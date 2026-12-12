@@ -53,8 +53,12 @@ This private adaptation lives outside the GameHelper2 fork. Supply the host chec
      dotnet build RunecraftHelper.csproj -c Release -p:EnableWindowsTargeting=true
    ```
 
-Publish the DLL/PDB plus bundled JSON, icons, and localization into the private repository's
-`dist/RunecraftHelper/`; the GameHelper runtime links directly to that directory.
+In the local PoE2 workspace, edit `Plugins/RunecraftHelper` and use
+`Start-GameHelper2.sh --build-plugins` from the workspace root. The starter
+builds the managed host and plugins together and copies declared artifacts
+into `GameHelper2-LinuxFork/dist/GameHelper2-linux/Plugins/RunecraftHelper`.
+That runtime directory contains compiled artifacts and personal state, not
+a symlink to the editable sources.
 
 ## Settings
 
