@@ -684,6 +684,7 @@ namespace RunecraftHelper
             var now = DateTime.UtcNow;
             if (now >= this.expNextScanUtc)
             {
+                using var profile = GameHelper.Ui.PerformanceProfiler.Profile("RunecraftHelper", "ExpeditionScan");
                 this.ScanExpedition();
                 this.expNextScanUtc = now.AddMilliseconds(500);
             }
@@ -764,20 +765,30 @@ namespace RunecraftHelper
             {
                 var e = kv.Value;
                 if (e == null || !e.IsValid) continue;
+                var path = e.Path ?? string.Empty;
+                bool mightBeBlocker = path.Contains("DevourerSegment", StringComparison.OrdinalIgnoreCase);
+                ExpKind? kind = path.Equals(ExpDetonatorPath, StringComparison.OrdinalIgnoreCase) ? ExpKind.Detonator
+                    : path.Equals(ExpExplosivePath, StringComparison.OrdinalIgnoreCase) ? ExpKind.Charge
+                    : path.Contains(ExpMonolithPath, StringComparison.OrdinalIgnoreCase) ? ExpKind.Monolith
+                    : e.EntitySubtype == EntitySubtypes.ExpeditionChest ||
+                      path.StartsWith("Metadata/Chests/LeaguesExpedition", StringComparison.OrdinalIgnoreCase) ? ExpKind.Chest
+                    : path.Contains(ExpSentinelPath, StringComparison.OrdinalIgnoreCase) ? ExpKind.Sentinel
+                    : e.EntityCustomGroup == 100 || path.Contains(ExpMarkerPath, StringComparison.OrdinalIgnoreCase) ? ExpKind.Marker
+                    : e.EntityCustomGroup == 101 || path.Contains(ExpRelicPath, StringComparison.OrdinalIgnoreCase) ? ExpKind.Remnant
+                    : null;
+                if (kind == null && !mightBeBlocker) continue;
                 if (!e.TryGetComponent<Render>(out var render)) continue;
                 var pos = new Vector2(render.GridPosition.X, render.GridPosition.Y);
                 var world = render.WorldPosition;
-                float groundZ = render.TerrainHeight;
-                var path = e.Path ?? string.Empty;
 
-                if (path.IndexOf("DevourerSegment", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                if (mightBeBlocker &&
                     e.TryGetComponent<TriggerableBlockage>(out var tb))
                 {
                     blockers.Add(((int)Math.Round(pos.X), (int)Math.Round(pos.Y), world.Z, tb.IsBlocked, e.Id));
                     // fall through: a blocker won't match any of the target classifications below.
                 }
 
-                if (path.Equals(ExpDetonatorPath, StringComparison.OrdinalIgnoreCase))
+                if (kind == ExpKind.Detonator)
                 {
                     this.expHasDetonator = true;
                     this.expDetonatorPos = pos;
@@ -800,7 +811,7 @@ namespace RunecraftHelper
                     continue;
                 }
 
-                if (path.Equals(ExpExplosivePath, StringComparison.OrdinalIgnoreCase))
+                if (kind == ExpKind.Charge)
                 {
                     // Accumulate the id (placed charges don't move/despawn mid-dig) so the count survives walking
                     // away from earlier charges AND grows when you place a new one far from the rest.
@@ -809,7 +820,7 @@ namespace RunecraftHelper
                     continue;
                 }
 
-                if (path.IndexOf(ExpMonolithPath, StringComparison.OrdinalIgnoreCase) >= 0)
+                if (kind == ExpKind.Monolith)
                 {
                     // Standalone non-Expedition monolith (activated==1): skip it as a route target AND purge any
                     // stale cached value, so the keep-the-last-known-value logic below can't resurrect it.
@@ -828,14 +839,13 @@ namespace RunecraftHelper
                     continue;
                 }
 
-                if (e.EntitySubtype == EntitySubtypes.ExpeditionChest ||
-                    path.StartsWith("Metadata/Chests/LeaguesExpedition", StringComparison.OrdinalIgnoreCase))
+                if (kind == ExpKind.Chest)
                 {
                     others.Add((ExpKind.Chest, pos, world, ChestInfo(path), 0));
                     continue;
                 }
 
-                if (path.IndexOf(ExpSentinelPath, StringComparison.OrdinalIgnoreCase) >= 0)
+                if (kind == ExpKind.Sentinel)
                 {
                     // Kalguur Sentinel buff object. Detected by presence only (the empowerment magnitude is
                     // server-side); the route treats it as a high-priority anchor when logbook flags exist (Normal).
@@ -844,17 +854,17 @@ namespace RunecraftHelper
                     continue;
                 }
 
-                if (e.EntityCustomGroup == 100 || path.IndexOf(ExpMarkerPath, StringComparison.OrdinalIgnoreCase) >= 0)
+                if (kind == ExpKind.Marker)
                 {
                     string icon = e.TryGetComponent<MinimapIcon>(out var mi) && !string.IsNullOrEmpty(mi.IconName)
                         ? mi.IconName
                         : "marker";
                     others.Add((ExpKind.Marker, pos, world, icon, 0));
-                    this.expTargetCache[(long)e.Id] = new ExpCachedTarget(pos, world, ExpKind.Marker, icon, 0, groundZ);
+                    this.expTargetCache[(long)e.Id] = new ExpCachedTarget(pos, world, ExpKind.Marker, icon, 0, render.TerrainHeight);
                     continue;
                 }
 
-                if (e.EntityCustomGroup == 101 || path.IndexOf(ExpRelicPath, StringComparison.OrdinalIgnoreCase) >= 0)
+                if (kind == ExpKind.Remnant)
                 {
                     // Cache the relic's mod ids (joined) so the planner can value it from the active buff profile,
                     // out of the network bubble. ModNames can read empty before the component first resolves — keep

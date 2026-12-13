@@ -1057,44 +1057,23 @@ namespace RunecraftHelper
             v.Candidates.Add(c);
         }
 
-        // Build {BaseItemType.Id → localized Name} once per session so the rewards window can show reward
-        // names in the client's language (the catalog json carries only English names). Rooted at the
-        // global FileRoot registry (Core.CurrentAreaLoadedFiles.Address) — always available in-game, so it
-        // works without the Combinations panel being open. Throttled while empty so the pointer walk doesn't
-        // run every frame.
-        // FileRoot route + row layout: obsidian poe2/Loaders.md.
+        // Keep the English catalog fallback while indexing names in small frame slices.
         private void BuildMetaToLocalNameIfNeeded()
         {
             if (this.metaToLocalName.Count > 0) return;
-            var now = DateTime.UtcNow;
-            if (now < this.metaToLocalNextTryUtc) return;
-            this.metaToLocalNextTryUtc = now.AddSeconds(2);
-            if (!this.EnsureProcess()) return;
-
-            var fileRoot = Core.CurrentAreaLoadedFiles.Address;
-            if (fileRoot == IntPtr.Zero) return;
-            var bitTable = this.FindBaseItemTypesHandle(fileRoot, IntPtr.Zero);
-            if (bitTable == IntPtr.Zero) return;
-
-            var bitVec = this.ReadPtr(bitTable + TableRowsVectorOffset);
-            var bitBegin = this.ReadPtr(bitVec);
-            var bitEnd = this.ReadPtr(bitVec + 8);
-            if (bitBegin == IntPtr.Zero || (long)bitEnd <= (long)bitBegin) return;
-            long bitCount = ((long)bitEnd - (long)bitBegin) / BaseItemTypeStride;
-            if (bitCount <= 0 || bitCount > 200000) return;
-
-            var dict = new Dictionary<string, string>(StringComparer.Ordinal);
-            for (long j = 0; j < bitCount; j++)
+            if (this.localizedRewardNameScan == null)
             {
-                var row = bitBegin + (nint)(j * BaseItemTypeStride);
-                var id = this.ReadUtf16Z(this.ReadPtr(row + BaseItemTypeIdOffset), 128);
-                if (id.Length == 0) continue;
-                var name = this.ReadUtf16Z(this.ReadPtr(row + BaseItemTypeNameOffset), 64);
-                if (name.Length < 2) continue;
-                dict[id] = name.Trim();
+                if (DateTime.UtcNow < this.metaToLocalNextTryUtc) return;
+                var fileRoot = Core.CurrentAreaLoadedFiles.Address;
+                if (fileRoot == IntPtr.Zero) return;
+                this.localizedRewardNameScan = this.ScanLocalizedRewardNames(fileRoot).GetEnumerator();
             }
 
-            if (dict.Count > 0) this.metaToLocalName = dict;
+            using var profile = GameHelper.Ui.PerformanceProfiler.Profile("RunecraftHelper", "LocalizedRewardNameScan");
+            if (RunecraftFrameWorkPolicy.AdvanceScan(this.localizedRewardNameScan)) return;
+            this.localizedRewardNameScan.Dispose();
+            this.localizedRewardNameScan = null;
+            this.metaToLocalNextTryUtc = DateTime.UtcNow.AddSeconds(2);
         }
 
         // True if Expedition2RunesWeights enables a partial recipe of `size` for anchor `idx` at hole

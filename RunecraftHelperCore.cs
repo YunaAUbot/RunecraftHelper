@@ -82,14 +82,14 @@ namespace RunecraftHelper
         // (English) fails on non-English clients. We translate the localized name → the item's
         // language-independent BaseItemType.Id via the game's own MAIN BaseItemTypes table, whose Name
         // column is merged to the active-language strings at runtime:
-        //   BaseItemType row (stride 0x168):
+        //   BaseItemType row (1.0 stride 0x16D):
         //     +0x00 → meta-path "Metadata/Items/.../<Id>" (Id last segment is the canonical key
         //             — its trailing digit, when present, encodes the currency tier:
         //             Regal=CurrencyUpgradeMagicToRare, Greater=…2, Perfect=…3).
         //     +0x20 → localized display-name buffer.
         //     +0x78 → +0x08 → art ".dds" path (one icon can cover 3 currency tiers, so we prefer
         //             +0x00's tiered Id and use the dds only as a fallback key).
-        // The table is located DIRECTLY by walking the panel's (and the recipe handle's) pointer graph
+        // The table is located by walking the FileRoot registry's pointer graph
         // to the dat-file handle whose path ends with "Balance/BaseItemTypes.dat" — NOT a per-language
         // overlay ("…/Russian/…"), whose rows lack the schema. Previously we hopped via the recipe
         // table's reward-FK at recipe+0x34, but that row layout drifts between patches (it broke the
@@ -97,7 +97,7 @@ namespace RunecraftHelper
         // in-module vtable at +0x00, path string at +0x08, {begin,end} rows-vector pointer at +0x28.
         private const int TableRowsVectorOffset = 0x28;    // table object → ptr to {begin,end} rows vector
         private const int DatPathOffset = 0x08;            // dat-file handle/table object → path string ptr
-        private const int BaseItemTypeStride = 0x168;
+        private const int BaseItemTypeStride = 0x16D;
         private const int BaseItemTypeIdOffset = 0x00;     // → meta-path "Metadata/Items/.../<Id>"
         private const int BaseItemTypeNameOffset = 0x20;   // → localized display-name buffer
         private const int BaseItemTypeArtOffset = 0x78;    // → sub-object; +0x08 → ".dds" art path
@@ -126,6 +126,7 @@ namespace RunecraftHelper
         // change (language-specific). See obsidian poe2/Loaders.md (FileRoot route).
         private Dictionary<string, string> metaToLocalName = new(StringComparer.Ordinal);
         private DateTime metaToLocalNextTryUtc = DateTime.MinValue;
+        private IEnumerator<ValueTuple>? localizedRewardNameScan;
 
         private string SettingPathname => Path.Join(this.DllDirectory, "config", "settings.txt");
 
@@ -575,52 +576,62 @@ namespace RunecraftHelper
         }
 
 
-        // Walk a pointer graph (BFS) to a loaded dat-file handle whose path satisfies `pathMatch`: a heap
-        // object whose +0x00 is an in-module vtable and whose +0x08 points to its path string. The vtable
-        // gate keeps the (remote) string read off the vast majority of nodes. TWO roots are accepted so a
-        // table not reachable from the panel can still be found via another handle in the same dat
-        // registry. Bounded by visited count + depth so it can't run away.
-        private IntPtr FindDatHandle(IntPtr root1, IntPtr root2, Func<string, bool> pathMatch)
+        // Walk the FileRoot graph and index its rows in slices. Gate path reads on the
+        // table vtable so normal heap nodes don't require remote string reads.
+        private IEnumerable<ValueTuple> ScanLocalizedRewardNames(IntPtr fileRoot)
         {
-            var seen = new HashSet<long>();
-            var queue = new Queue<(IntPtr addr, int depth)>();
-            if (root1 != IntPtr.Zero && seen.Add((long)root1)) queue.Enqueue((root1, 0));
-            if (root2 != IntPtr.Zero && seen.Add((long)root2)) queue.Enqueue((root2, 0));
-            int visited = 0;
-            while (queue.Count > 0 && visited < 80000)
+            IntPtr table = IntPtr.Zero;
+            var seen = new HashSet<long> { (long)fileRoot };
+            var queue = new Queue<(IntPtr Address, int Depth)>();
+            queue.Enqueue((fileRoot, 0));
+            var buffer = new byte[0x180];
+            const int MaxNodes = 80000;
+            while (queue.TryDequeue(out var node))
             {
-                var (addr, depth) = queue.Dequeue();
-                visited++;
-
-                if (IsExeAddr(this.ReadPtr(addr)))
+                var (address, depth) = node;
+                if (IsExeAddr(this.ReadPtr(address)) &&
+                    this.ReadUtf16Z(this.ReadPtr(address + DatPathOffset), 96)
+                        .EndsWith("Balance/BaseItemTypes.dat", StringComparison.Ordinal))
                 {
-                    var pathPtr = this.ReadPtr(addr + DatPathOffset);
-                    if (pathPtr != IntPtr.Zero)
+                    table = address;
+                    break;
+                }
+
+                if (depth < 8 && seen.Count < MaxNodes &&
+                    ReadProcessMemory(this.processHandle, address, buffer, (uint)buffer.Length, out var read))
+                {
+                    for (int offset = 0; offset + 8 <= read && seen.Count < MaxNodes; offset += 8)
                     {
-                        var s = this.ReadUtf16Z(pathPtr, 96);
-                        if (pathMatch(s)) return addr;
+                        long child = BitConverter.ToInt64(buffer, offset);
+                        if ((ulong)child >= 0x10000 && (ulong)child <= 0x7FFFFFFFFFFF && seen.Add(child))
+                            queue.Enqueue(((IntPtr)child, depth + 1));
                     }
                 }
-
-                if (depth >= 8) continue;
-                var buf = new byte[0x180];
-                if (!ReadProcessMemory(this.processHandle, addr, buf, (uint)buf.Length, out var got)) continue;
-                for (int o = 0; o + 8 <= got; o += 8)
-                {
-                    long v = BitConverter.ToInt64(buf, o);
-                    if ((ulong)v < 0x10000 || (ulong)v > 0x7FFFFFFFFFFF) continue;
-                    if (seen.Add(v)) queue.Enqueue(((IntPtr)v, depth + 1));
-                }
+                yield return default;
             }
-            return IntPtr.Zero;
+
+            if (table == IntPtr.Zero) yield break;
+            var vector = this.ReadPtr(table + TableRowsVectorOffset);
+            var begin = this.ReadPtr(vector);
+            long bytes = (long)this.ReadPtr(vector + 8) - (long)begin;
+            if (begin == IntPtr.Zero || bytes <= 0 || bytes % BaseItemTypeStride != 0 ||
+                bytes / BaseItemTypeStride > 200000) yield break;
+
+            var names = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (long offset = 0; offset < bytes; offset += BaseItemTypeStride)
+            {
+                var row = begin + (nint)offset;
+                var id = this.ReadUtf16Z(this.ReadPtr(row + BaseItemTypeIdOffset), 128);
+                if (id.Length > 0)
+                {
+                    var name = this.ReadUtf16Z(this.ReadPtr(row + BaseItemTypeNameOffset), 64).Trim();
+                    if (name.Length >= 2) names[id] = name;
+                }
+                yield return default;
+            }
+
+            this.metaToLocalName = names;
         }
-
-
-        // Main BaseItemTypes dat handle (path ends ".../Balance/BaseItemTypes.dat"). `recipeHandle` is a
-        // second BFS root (same dat registry) for when the table isn't reachable from the panel alone.
-        private IntPtr FindBaseItemTypesHandle(IntPtr panel, IntPtr recipeHandle) =>
-            this.FindDatHandle(panel, recipeHandle,
-                s => s.EndsWith("Balance/BaseItemTypes.dat", StringComparison.Ordinal));
 
         // True for addresses inside a loaded module (exe/dll) — user-mode module region is ≥ ~0x7FF0…,
         // far above heap allocations (~0x000002…). Cheap gate for "looks like a vtable".
@@ -1294,7 +1305,9 @@ namespace RunecraftHelper
 
             this.handlePid = 0;
             this.lastGoodGeom.Clear();
-            this.metaToLocalName = new Dictionary<string, string>(StringComparer.Ordinal);
+            this.localizedRewardNameScan?.Dispose();
+            this.localizedRewardNameScan = null;
+            this.metaToLocalName.Clear();
             this.metaToLocalNextTryUtc = DateTime.MinValue;
         }
 
