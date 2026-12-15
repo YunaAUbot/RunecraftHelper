@@ -1,8 +1,25 @@
 namespace RunecraftHelper.Tests;
 using System.Numerics;
+using GameHelper.Navigation;
 using Xunit;
 public sealed class PathfindingTests
 {
+    [Fact]
+    public void MeasurementRetainsRawCostAndRespectsRoutingLimits()
+    {
+        byte[] data = Enumerable.Repeat((byte)0x11, 8*16).ToArray();
+        var result = WalkablePathfinder.Search(data,8,Vector2.Zero,new(3,4));
+        Assert.Equal(5f,result.SmoothedLength);
+        Assert.InRange(result.Cost,5.24f,5.25f);
+        var far = WalkablePathfinder.Search(data,8,Vector2.Zero,new(3,4),maxDistance:4,measureBeyondLimit:true);
+        Assert.Null(far.Path);
+        Assert.Equal(result.Cost,far.Cost);
+        Assert.Equal(WalkablePathfinder.Outcome.CostLimit,
+            WalkablePathfinder.Search(data,8,Vector2.Zero,new(3,4),maxCost:5).Status);
+        Assert.Null(WalkablePathfinder.FindPath(data,8,Vector2.Zero,new(100,0),snapRadius:75));
+        Assert.NotNull(WalkablePathfinder.FindPath(data,8,Vector2.Zero,new(100,0)));
+    }
+
     [Fact]
     public void BoundsAndCancellation()
     {
@@ -11,7 +28,7 @@ public sealed class PathfindingTests
         Assert.False(LineWalker.IsWalkable(data, 8, 16, 0));
         using var stop = new CancellationTokenSource();stop.Cancel();
         Assert.Throws<OperationCanceledException>(()=>WalkablePathfinder.FindPath(data,8,Vector2.Zero,Vector2.One,cancellationToken:stop.Token));
-        Assert.Throws<OperationCanceledException>(()=>WalkablePathfinder.FindPathCost(data,8,Vector2.Zero,Vector2.One,cancellationToken:stop.Token));
+        Assert.Throws<OperationCanceledException>(()=>WalkablePathfinder.Search(data,8,Vector2.Zero,Vector2.One,cancellationToken:stop.Token));
     }
     [Fact]
     public void AStarAgreesWithDijkstraOnRandomMaps()
@@ -38,7 +55,7 @@ public sealed class PathfindingTests
                     if(next<distances[index]){distances[index]=next;queue.Enqueue(index,next);}
                 }
             }
-            var actual=WalkablePathfinder.FindPathCost(data,bpr,Vector2.Zero,new(w-1,w-1));
+            var actual=WalkablePathfinder.Search(data,bpr,Vector2.Zero,new(w-1,w-1)).Cost;
             if(float.IsPositiveInfinity(distances[^1]))Assert.Equal(-1f,actual);
             else Assert.InRange(Math.Abs(actual-distances[^1]),0,0.001f);
         }

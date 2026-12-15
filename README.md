@@ -13,10 +13,16 @@ glance without leaving the panel and without a separate window stealing focus.
 - **In-panel price overlay.** The value is drawn (with a drop shadow) on each visible row; the in-game
   reward name is never duplicated — you read it from the panel in your own client language. Font size
   tracks the row height. No screen OCR — rows are read directly from the UI tree.
+- **Rune chains.** A green frame marks the most valuable priced reward. An amber frame
+  marks the strongest beneficial rune the gold socket can propagate, even on unpriced rows.
+  A rune marked “taken” is already in the chain.
+- **Expedition planner.** Adjust rune weights and socket thresholds, then use **Run** or
+  the optional hotkey to recalculate. The route accounts for exploding props and logbook
+  remnants. Large-map overlays follow both players in local co-op.
 - **Value color-coding** (`ColorMode`): *Off* (neutral), *Relative* (green/yellow/red vs. the median
   of the rows on screen) or *Absolute* (fixed Exalted thresholds). Default: Relative.
-- **Adjustable X offset** for the price text, to clear long localized names (or compensate for the
-  black bars in letterbox display modes).
+- **Adjustable X offset** for the price text. Prices start just beyond the right edge of each
+  reward, so even long names remain readable. GameHelper accounts for letterboxing.
 - Resolves the panel by **UI Flags fingerprint with backtracking**, so it survives child-index
   shuffles between game restarts and patches instead of breaking on a fixed path.
 - **Language-independent reward matching.** The panel only shows the reward as *localized* text, so
@@ -65,8 +71,9 @@ a symlink to the editable sources.
 | Setting | Default | Notes |
 |---|---|---|
 | **Color mode** | `Relative` | Price-text tint: `Off` / `Relative` (vs. on-screen median) / `Absolute` (fixed Exalted thresholds). |
-| **Price X offset** | `0` | Horizontal nudge (px) of the price text; clears long names / letterbox bars (−400…+400). |
-| **Show debug list window** | `on` | Per-row table: count · metaId · dds-art · price · poe.ninja name. |
+| **Price X offset** | `0` | Move prices left or right from the end of each reward row (−400…+400 px). |
+| **Show debug list window** | `off` | Per-row table: count · metaId · dds-art · price · poe.ninja name. |
+| **Run hotkey** | `off` | Runs the planner while an expedition is active, even with its window collapsed. |
 
 The settings panel shows NinjaPricer's provider/source, league, refresh state, item count, and last
 update time. **Refresh now** delegates to NinjaPricer.

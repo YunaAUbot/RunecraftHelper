@@ -6,41 +6,26 @@ namespace RunecraftHelper
     using System.Numerics;
     using System.Runtime.InteropServices;
     using System.Text;
+    using ClickableTransparentOverlay.Win32;
     using GameHelper;
     using GameHelper.Localization;
     using GameHelper.Plugin;
     using GameHelper.Plugin.Price;
     using GameHelper.RemoteEnums;
+    using GameHelper.RemoteEnums.Entity;
     using GameHelper.RemoteObjects.Components;
     using GameHelper.RemoteObjects.States.InGameStateObjects;
+    using GameHelper.Utils;
     using GameOffsets.Natives;
+    using GameOffsets.Objects.States.InGameState;
     using GameOffsets.Objects.UiElement;
     using ImGuiNET;
     using Newtonsoft.Json;
 
-    public sealed partial class RunecraftHelperCore : PCore<RunecraftHelperSettings>
+    public sealed partial class RunecraftHelperCore : PCore<RunecraftHelperSettings>, IDiagnosticProvider
     {
-        // Fixed UI path through PoE2 0.5.x's Runeshape Combinations panel:
-        //   GameUi → window-container → ? → ? → ? → recipes-container
-        // Child indices wiggle across game restarts, but each UiElement's Flags field encodes
-        // its "role" (panel/list/row/etc.) and those bits stay stable — so we match by Flags
-        // fingerprint instead of by index. The IsVisible bit (bit 0x0B / mask 0x800) is masked
-        // out before comparison because it toggles when the player opens/closes the panel.
-        //
-        // PoE2's UI tree has many sibling UiElements sharing the same fp at each level, so a
-        // greedy "pick the first/visible match" walk can step into the wrong subtree and
-        // silently dead-end. WalkFp instead BACKTRACKS: at each step it tries every matching
-        // sibling (visible candidates first), recurses, and keeps whichever branch reaches a
-        // valid recipes-container at the bottom (see IsRecipesContainer). Mirrors the Atlas
-        // plugin's resolver.
-        //
-        // GateStep (the window-container) is the panel-open gate: its IsVisible bit flips with
-        // the panel, so that hop only accepts a visible match — when the panel is closed the
-        // whole walk fails and we draw nothing.
-        //
-        // The recipes-container has ~320 child rows; only a handful are visible at a time (rest
-        // are scrolled off / templated). Each visible row's kid[0] holds an inline std::wstring
-        // "<count>x <name>" at +0x390.
+        // Backtrack across visible siblings by role, not index. A hidden sibling
+        // with the same path holds the expedition bonus list, not the recipes.
         private static readonly uint[] PanelFlagFingerprints =
         {
             0x00462EF1, // window-container (its IsVisible bit toggles with the panel)
@@ -49,7 +34,10 @@ namespace RunecraftHelper
             0x00542EF1,
             0x00502EF1, // recipes-container
         };
-        private const int GateStep = 0;
+
+        // Hide world overlays behind large panels, never the price labels on the panel itself.
+        private static bool IsAnyLargePanelOpen =>
+            Core.States.InGameStateObject.GameUi.IsAnyLargePanelOpen;
 
         // The scroll viewport (the fixed-size clip window) is the element matched at this fp step —
         // PanelFlagFingerprints[2] = 0x00502EF7, the recipes-container's grandparent. Live reads
@@ -60,19 +48,32 @@ namespace RunecraftHelper
         private const int ViewportStep = 2;
         private IntPtr resolvedViewport;
 
-        // Scroll content offset of a UiElement, at +0x120 (StdTuple2D<float>, just past RelativePosition
-        // @ +0x118). On a scroll-viewport (mask) element this is the translation applied to its content
-        // child as the list scrolls (Y goes negative scrolling down); it is NOT reflected in the content
-        // child's RelativePosition/PositionModifier. Read directly here (not via GameOffsets) so the
-        // plugin stays self-contained across GH versions. Verified live on PoE2 0.5.x (docs/re-findings.md §3).
-        private const int ScrollOffsetFieldOffset = 0x120;
-        // The resolved viewport's scroll offset, re-read once per frame in DrawOverlay and added to the
-        // content rows' positions (see TryGetUnscaledPosition).
-        private Vector2 viewportScrollOffset;
+        // Local co-op, recomputed once per frame by UpdateCoopState.
+        private bool coopActive;
+        private bool coopOtherKnown;
+        private Vector2 coopOtherPos;
+        private float coopOtherHeight;
+        private IntPtr coopPanelRoot;
+        private long coopSearchNextTicks;
+        private EntityNodeKey coopPlayerKey;
+        private long coopPlayerNextTicks;
+        private readonly Stack<(IntPtr Node, int Depth)> coopPanelSearch = new();
+        // Local co-op panel hunt (see ResolvePanel): how deep under LeftPanel/RightPanel to look,
+        // how many children of one node are worth walking, and how often the hunt may run at all.
+        private const int CoopSearchMaxDepth = 4;
+        private const int CoopSearchMaxChildren = 100;
+        private const long CoopSearchIntervalMs = 500;
 
-        private const int NameWStringOffset = 0x390;
-        private const int UiElementChildrenOffset = 0x10;
-        private const int UiElementFlagsOffset = 0x180;
+        // How far off screen centre the local player must sit before co-op is assumed (Radar's value).
+        private const float CoopOffCentrePx = 35f;
+
+        // Prefer the rendered label without markup; 1.0 also exposes the raw text at +0x358.
+        private const int RenderedTextOffset = 0x490;
+        private const int NameWStringOffset = 0x358;
+        private static readonly int UiElementChildrenOffset =
+            (int)Marshal.OffsetOf<UiElementBaseOffset>(nameof(UiElementBaseOffset.ChildrensPtr));
+        private static readonly int UiElementFlagsOffset =
+            (int)Marshal.OffsetOf<UiElementBaseOffset>(nameof(UiElementBaseOffset.Flags));
         private const int IsVisibleBit = 0x0B;
         private const uint IsVisibleMask = 1u << IsVisibleBit; // = 0x800
 
@@ -87,7 +88,7 @@ namespace RunecraftHelper
         //             — its trailing digit, when present, encodes the currency tier:
         //             Regal=CurrencyUpgradeMagicToRare, Greater=…2, Perfect=…3).
         //     +0x20 → localized display-name buffer.
-        //     +0x78 → +0x08 → art ".dds" path (one icon can cover 3 currency tiers, so we prefer
+        //     +0x7c → +0x08 → art ".dds" path (one icon can cover 3 currency tiers, so we prefer
         //             +0x00's tiered Id and use the dds only as a fallback key).
         // The table is located by walking the FileRoot registry's pointer graph
         // to the dat-file handle whose path ends with "Balance/BaseItemTypes.dat" — NOT a per-language
@@ -100,11 +101,11 @@ namespace RunecraftHelper
         private const int BaseItemTypeStride = 0x16D;
         private const int BaseItemTypeIdOffset = 0x00;     // → meta-path "Metadata/Items/.../<Id>"
         private const int BaseItemTypeNameOffset = 0x20;   // → localized display-name buffer
-        private const int BaseItemTypeArtOffset = 0x78;    // → sub-object; +0x08 → ".dds" art path
+        private const int BaseItemTypeArtOffset = 0x7c;    // → sub-object; +0x08 → ".dds" art path
         private const int ArtSubPathOffset = 0x08;         //   art path = poe.ninja image-id
 
         // Combinations-panel row UiElement → its Expedition2Recipes_Row (live-verified back-ptr).
-        private const int RecipeRowBackPtrOffset = 0x540;
+        private const int RecipeRowBackPtrOffset = 0x530;
         // Expedition2Recipes_Row → reward BaseItemType* (null = "random currency" / no fixed item).
         private const int RecipeRewardItemOffset = 0x2c;
         // Expedition2Recipes_Row → level band (i32 MinLevelReq / i32 MaxLevelReq).
@@ -155,6 +156,9 @@ namespace RunecraftHelper
                                 ?? new RunecraftHelperSettings();
             }
 
+            this.EnsureRuneChainDefaults();
+            this.profileRevision++;
+            this.expNextScanUtc = DateTime.MinValue;
             this.pricing = ProviderPricingPass.Capture(() => PriceProviderRegistry.Current);
         }
 
@@ -217,22 +221,34 @@ namespace RunecraftHelper
             {
                 ImGui.Spacing();
 
-                ImGui.Checkbox(this.L("mono.show_glow_runes", "Show glow runes"), ref this.Settings.ShowGlowRunes);
-                if (this.Settings.ShowGlowRunes)
+                ImGui.TextDisabled(this.L("mono.map_value_hint", "Paints each monolith's best value (ex) on the large-map overlay"));
+                ImGui.Checkbox(this.L("mono.draw_on_map", "Draw value on map overlay"), ref this.Settings.DrawMonolithValueOnMap);
+                if (this.Settings.DrawMonolithValueOnMap)
                 {
-                    ImGui.TextDisabled(this.L("mono.glow_hint",
-                        "Labels a monolith on the large map with a watched rune found on a glowing\n" +
-                        "socket. Highest-weight match shows; ties show all. Defaults can be toggled off but not removed."));
-                    this.EnsureGlowRuneDefaults();
-                    this.DrawGlowRuneTable();
+                    ImGui.Indent();
+                    ImGui.Checkbox(this.L("mono.show_holes_on_map", "Show socket count"), ref this.Settings.ShowHoleCountOnMap);
+                    ImGui.TextDisabled(this.L("mono.show_holes_hint", "Prefixes the label with the socket count: \"[5] 49 ex\""));
+                    ImGui.Spacing();
+                    ImGui.Checkbox(this.L("mono.chosen_rune_on_map", "Name the committed rune"),
+                                   ref this.Settings.ShowChosenRuneOnMap);
+                    ImGui.TextDisabled(this.L("mono.chosen_rune_hint",
+                        "A monolith whose chosen recipe is not its best-paying one was taken for the rune,\n" +
+                        "so the label names that rune instead of a price that undersells it: \"[5] Opulent\".\n" +
+                        "A monolith sealed by a currency reroll shows both, since neither can change any\n" +
+                        "more and its recipe was force-picked at random: \"[5] 49 ex | Opulent\"."));
+                    ImGui.Unindent();
                 }
 
-                ImGui.Separator();
                 ImGui.Spacing();
 
-                ImGui.Checkbox(this.L("mono.highlight_locked", "Highlight locked recipe (sealed monolith)"), ref this.Settings.HighlightLockedRecipeInPanel);
-                if (this.Settings.HighlightLockedRecipeInPanel)
-                    ImGui.TextDisabled(this.L("mono.highlight_locked_hint", "Gold border on the panel row of a sealed monolith's locked-in recipe."));
+                // Just the toggle — which runes are worth showing comes from the rune-chain weight table
+                // (Expedition tab), so there is no second rune list to keep in sync with it.
+                ImGui.Checkbox(this.L("mono.show_glow_runes", "Show glow runes"), ref this.Settings.ShowGlowRunes);
+                if (this.Settings.ShowGlowRunes)
+                    ImGui.TextDisabled(this.L("mono.glow_hint",
+                        "Labels a monolith on the large map with the rune(s) it would propagate from its gold\n" +
+                        "socket, best first, joined by \" | \". Only runes the rune-chain table values above\n" +
+                        "1.00 are shown — a monolith with nothing worth propagating stays unlabelled."));
 
                 ImGui.Separator();
                 ImGui.Spacing();
@@ -244,7 +260,7 @@ namespace RunecraftHelper
                     // in-game Runeshape Combinations panel (the monolith reward overlay).
                     int colorMode = (int)this.Settings.ColorMode;
                     // Combo items are null-separated for ImGui; keep the \0 joins in C# and localize each item on
-                    // its own key (avoids fragile   escapes inside the JSON dictionaries).
+                    // its own key (avoids fragile \0 escapes inside the JSON dictionaries).
                     string priceItems = this.L("mono.price_off", "Off") + "\0" +
                                         this.L("mono.price_relative", "Relative (vs. median on screen)") + "\0" +
                                         this.L("mono.price_absolute", "Absolute (Exalted thresholds)") + "\0";
@@ -260,19 +276,6 @@ namespace RunecraftHelper
                     ImGui.TextDisabled(this.L("mono.highlight_threshold_hint",
                         "Tints a monolith's header by its best reward value: green at/above the\n" +
                         "threshold, yellow from 0.6× up to it, none below. 0 = off (use Price color)."));
-
-                    ImGui.Separator();
-                    ImGui.Spacing();
-
-                    ImGui.TextDisabled(this.L("mono.map_value_hint", "Paints each monolith's best value (ex) on the large-map overlay"));
-                    ImGui.Checkbox(this.L("mono.draw_on_map", "Draw value on map overlay"), ref this.Settings.DrawMonolithValueOnMap);
-                    if (this.Settings.DrawMonolithValueOnMap)
-                    {
-                        ImGui.Checkbox(this.L("mono.hide_map_when_panel", "Hide map values while Combinations panel open"), ref this.Settings.HideMapValueWhenPanelOpen);
-                        ImGui.SliderFloat(this.L("mono.map_scale", "Map value scale"), ref this.Settings.MapValueScaleMultiplier, 0.1f, 3f, "%.2f");
-                        ImGui.SliderFloat(this.L("mono.map_x", "Map value X offset"), ref this.Settings.MapValueXOffset, -200f, 200f, "%.0f");
-                        ImGui.SliderFloat(this.L("mono.map_y", "Map value Y offset"), ref this.Settings.MapValueYOffset, -200f, 200f, "%.0f");
-                    }
                 }
 
                 //ImGui.Checkbox("Show monolith debug window", ref this.Settings.ShowWindow);
@@ -281,11 +284,28 @@ namespace RunecraftHelper
 
             if (ImGui.BeginTabItem(this.Loc.Title("tab.expedition", "Expedition", "rh_tab_expedition")))
             {
+                ImGui.Spacing();
+
                 ImGui.TextDisabled(this.L("exp.planner_caption", "Explosive-chain route planner"));
                 ImGui.Checkbox(this.L("exp.show_planner", "Show route planner"), ref this.Settings.ShowExpeditionPlanner);
                 if (this.Settings.ShowExpeditionPlanner)
                 {
                     ImGui.TextDisabled(this.L("exp.planner_hint", "A planner window appears while the in-game explosive HUD is visible"));
+
+                    // Run hotkey. Kept next to the planner toggle rather than on a general "input" page: it is
+                    // meaningless unless the planner is on, and the key only does anything inside an expedition.
+                    ImGui.Checkbox(this.L("exp.run_hotkey", "Run hotkey"), ref this.Settings.ExpPlannerRunHotkeyEnabled);
+                    if (this.Settings.ExpPlannerRunHotkeyEnabled)
+                    {
+                        ImGui.Indent();
+                        ImGui.SetNextItemWidth(220f);
+                        ImGuiHelper.NonContinuousEnumComboBox(this.L("exp.run_hotkey_key", "Key"), ref this.Settings.ExpPlannerRunHotkey);
+                        ImGui.TextDisabled(this.L("exp.run_hotkey_hint",
+                            "Rebuilds the route without the mouse, and works while the planner window is\n" +
+                            "collapsed. It listens only during an expedition, before the detonator is\n" +
+                            "pressed, so a key the game uses elsewhere (Shift) is usually fine here."));
+                        ImGui.Unindent();
+                    }
                     if(ImGui.CollapsingHeader(this.Loc.Title("exp.reward_profile", "Reward / target profile", "rh_exp_reward"))) {
                         this.DrawExpeditionTargetProfileSettings();
                     }
@@ -293,7 +313,16 @@ namespace RunecraftHelper
                     if(ImGui.CollapsingHeader(this.Loc.Title("exp.buff_profile", "Relic buff profile", "rh_exp_buff"))) {
                         this.DrawExpeditionBuffProfileSettings();
                     }
+
+                    // Rune-chain valuation is a route-planning input (it values the chain of monsters the
+                    // explosives unearth), so it lives with the planner and is gated on it.
+                    this.DrawRuneChainSection();
                 }
+
+                // Separator sits outside the planner gate so Debug is always set off from the section above
+                // it, planner on or off.
+                ImGui.Separator();
+                ImGui.Spacing();
 
                 if (ImGui.CollapsingHeader(this.Loc.Title("common.debug", "Debug", "rh_exp_debug")))
                 {
@@ -372,19 +401,25 @@ namespace RunecraftHelper
                 return;
             }
 
-            this.pricing = ProviderPricingPass.Capture(() => PriceProviderRegistry.Current);
-
             // When neither the game nor GameHelper is the foreground window the game hides its
             // panels; our overlay must follow suit, otherwise the price text floats over the
             // desktop / other apps (the game stays InGameState while alt-tabbed out).
-            if (!Core.Process.Foreground &&
-                System.Diagnostics.Process.GetCurrentProcess().MainWindowHandle != GetForegroundWindow())
+            if (!Core.Process.Foreground)
             {
-                this.recipes.Clear();
-                return;
+                using var process = System.Diagnostics.Process.GetCurrentProcess();
+                if (process.MainWindowHandle != GetForegroundWindow())
+                {
+                    this.recipes.Clear();
+                    return;
+                }
             }
 
             if (!this.EnsureProcess()) return;
+            this.pricing = ProviderPricingPass.Capture(() => PriceProviderRegistry.Current);
+
+            // Local co-op state first: both the panel walk below and every large-map overlay need it,
+            // and resolving it costs an entity scan -- so it happens exactly once per frame.
+            this.UpdateCoopState();
 
             // Resolve the Runeshape Combinations panel first: a non-zero result means it's open (the
             // fp-walk's gate requires a visible window-container). The monolith map labels use this to
@@ -396,7 +431,7 @@ namespace RunecraftHelper
             // scan inside DrawMonolithRewards; ShowWindow now opens the monolith debug window. The
             // locked-recipe highlight also needs the scan (to know each nearby station's locked recipe).
             bool wantLockHighlight = panelOpen && this.Settings.HighlightLockedRecipeInPanel;
-            if (this.Settings.ShowMonolithRewards || this.Settings.ShowWindow ||
+            if (this.Settings.ShowMonolithRewards || this.Settings.ShowWindow || this.bugReportOpen ||
                 this.Settings.DrawMonolithValueOnMap || this.Settings.ShowGlowRunes || wantLockHighlight)
                 this.DrawMonolithRewards(panelOpen);
 
@@ -417,6 +452,7 @@ namespace RunecraftHelper
             // before the panel-open early-return below.
             if (this.Settings.ShowExpeditionDebug || this.Settings.ShowExpeditionGridValue ||
                 this.Settings.ShowExpeditionPlanner || this.Settings.ShowExpeditionGates ||
+                this.Settings.ShowExpeditionProps ||
                 this.Settings.ShowExpeditionHeatmap || this.Settings.ShowExpeditionHeatmapMarkers)
                 this.ExpeditionTick();
 
@@ -429,28 +465,93 @@ namespace RunecraftHelper
             this.ReadVisibleRecipes(panel);
             if (this.recipes.Count == 0) return;
 
-            this.DrawOverlay();
+            this.DrawOverlay(panel);
         }
 
         // ── Panel resolution ──────────────────────────────────────────────
 
-        // Walk from GameUi.Address down to the recipes container by matching each step's Flags
-        // fingerprint (IsVisible bit masked), backtracking across sibling matches.
+        // In local co-op the panel is no longer a GameUi child: each player's UI hangs off
+        // LeftPanel / RightPanel, so the walk needs a second set of roots. That search is gated,
+        // cached and throttled rather than simply chained on, because ResolvePanel runs EVERY frame
+        // and a zero result is what tells the caller the panel is CLOSED -- the miss path is the
+        // normal case, not the exception, so anything expensive on it costs frames all session.
         private IntPtr ResolvePanel()
         {
             var gameUi = Core.States.InGameStateObject.GameUi.Address;
             this.resolvedViewport = IntPtr.Zero;
             if (gameUi == IntPtr.Zero) return IntPtr.Zero;
-            return this.WalkFp(gameUi, PanelFlagFingerprints, GateStep, 0);
+
+            var res = this.WalkFp(gameUi, 0);
+            if (res != IntPtr.Zero) return res;
+
+            if (!this.coopActive) return IntPtr.Zero;
+
+            // A root that produced a hit stays valid while the co-op layout does.
+            if (this.coopPanelRoot != IntPtr.Zero)
+            {
+                res = this.WalkFp(this.coopPanelRoot, 0);
+                if (res != IntPtr.Zero) return res;
+            }
+
+            var ui = Core.States.InGameStateObject.GameUi;
+            ReadOnlySpan<IntPtr> roots = [ui.LeftPanel.Address, ui.RightPanel.Address];
+
+            // The observed co-op layout, tried directly before any scanning.
+            foreach (var root in roots)
+            {
+                if (root == IntPtr.Zero) continue;
+                var known = this.GetChild(this.GetChild(this.GetChild(root, 3), 8), 0);
+                if (known == IntPtr.Zero) continue;
+                res = this.WalkFp(known, 0);
+                if (res != IntPtr.Zero)
+                {
+                    this.coopPanelRoot = known;
+                    return res;
+                }
+            }
+
+            // A layout change can require thousands of remote reads. Resume the
+            // depth-limited search next frame rather than blocking a render pass.
+            if (this.coopPanelSearch.Count == 0)
+            {
+                if (Environment.TickCount64 < this.coopSearchNextTicks) return IntPtr.Zero;
+                this.coopSearchNextTicks = Environment.TickCount64 + CoopSearchIntervalMs;
+                foreach (var root in roots)
+                    if (root != IntPtr.Zero) this.coopPanelSearch.Push((root, CoopSearchMaxDepth));
+            }
+
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            while (this.coopPanelSearch.TryPop(out var entry))
+            {
+                res = this.WalkFp(entry.Node, 0);
+                if (res != IntPtr.Zero)
+                {
+                    this.coopPanelRoot = entry.Node;
+                    this.coopPanelSearch.Clear();
+                    return res;
+                }
+
+                if (entry.Depth > 0 &&
+                    this.TryReadStdVector(entry.Node + UiElementChildrenOffset, out var first, out var last))
+                {
+                    long count = ((long)last - (long)first) / IntPtr.Size;
+                    if (count > 0 && count <= CoopSearchMaxChildren)
+                    {
+                        for (int i = (int)count - 1; i >= 0; i--)
+                        {
+                            var child = this.ReadPtr(first + (i * IntPtr.Size));
+                            if (child != IntPtr.Zero) this.coopPanelSearch.Push((child, entry.Depth - 1));
+                        }
+                    }
+                }
+                if (System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds >= 2) break;
+            }
+            return IntPtr.Zero;
         }
 
-        // Recursive backtracking fp-walk. At `step`, scan `parent`'s children for ones whose
-        // Flags (IsVisible bit masked) match fps[step], trying visible candidates before
-        // invisible ones, and recurse into each until a branch reaches a valid recipes container
-        // at the bottom. `gateStep` only accepts a visible match (the panel-open gate).
-        private IntPtr WalkFp(IntPtr parentAddr, uint[] fps, int gateStep, int step)
+        private IntPtr WalkFp(IntPtr parentAddr, int step)
         {
-            if (step == fps.Length)
+            if (step == PanelFlagFingerprints.Length)
                 return this.IsRecipesContainer(parentAddr) ? parentAddr : IntPtr.Zero;
 
             if (!this.TryReadStdVector(parentAddr + UiElementChildrenOffset, out var first, out var last))
@@ -458,40 +559,21 @@ namespace RunecraftHelper
             long n = ((long)last - (long)first) / 8;
             if (n <= 0 || n > 4000) return IntPtr.Zero;
 
-            uint target = fps[step] & ~IsVisibleMask;
-
-            // Pass 0 = visible candidates, pass 1 = invisible — so the gate naturally prefers
-            // the open instance, and other steps still fall back to invisible siblings.
-            for (int pass = 0; pass < 2; pass++)
+            uint target = PanelFlagFingerprints[step] | IsVisibleMask;
+            for (int i = 0; i < n; i++)
             {
-                bool wantVisible = pass == 0;
-                for (int i = 0; i < n; i++)
-                {
-                    var childAddr = this.ReadPtr(first + (nint)(i * 8));
-                    if (childAddr == IntPtr.Zero) continue;
-                    if (!this.TryReadFlags(childAddr, out var flags)) continue;
-                    if ((flags & ~IsVisibleMask) != target) continue;
+                var child = this.ReadPtr(first + (nint)(i * 8));
+                if (!this.TryReadFlags(child, out var flags) || flags != target) continue;
 
-                    bool visible = (flags & IsVisibleMask) != 0;
-                    if (visible != wantVisible) continue;
-                    if (step == gateStep && !visible) continue;
-
-                    var deeper = this.WalkFp(childAddr, fps, gateStep, step + 1);
-                    if (deeper != IntPtr.Zero)
-                    {
-                        // On the successful branch, the child matched at ViewportStep IS the scroll
-                        // viewport (the fixed clip window) — remember it for DrawOverlay's clipping.
-                        if (step == ViewportStep)
-                            this.resolvedViewport = childAddr;
-                        return deeper;
-                    }
-                }
+                var panel = this.WalkFp(child, step + 1);
+                if (panel == IntPtr.Zero) continue;
+                if (step == ViewportStep) this.resolvedViewport = child;
+                return panel;
             }
             return IntPtr.Zero;
         }
 
-        // Terminal validation for the fp-walk: the real recipes container holds row elements
-        // whose kid[0] carries the "<count>x <name>" label as an inline std::wstring at +0x390.
+        // Terminal validation: the first child of a recipe row is its reward label.
         // Requiring at least one child to yield a non-empty label distinguishes it from
         // unrelated siblings that share the same 0x00502EF1 fingerprint but contain no rows.
         private bool IsRecipesContainer(IntPtr addr)
@@ -506,7 +588,7 @@ namespace RunecraftHelper
                 if (row == IntPtr.Zero) continue;
                 var label = this.GetChild(row, 0);
                 if (label == IntPtr.Zero) continue;
-                if (!string.IsNullOrEmpty(this.ReadStdWString(label + NameWStringOffset)))
+                if (!string.IsNullOrEmpty(this.ReadLabelText(label)))
                     return true;
             }
             return false;
@@ -541,14 +623,13 @@ namespace RunecraftHelper
                 var label = this.GetChild(row, 0);
                 if (label == IntPtr.Zero) continue;
 
-                var raw = this.ReadStdWString(label + NameWStringOffset);
+                var raw = this.ReadLabelText(label);
                 if (string.IsNullOrEmpty(raw)) continue;
 
                 // Count ("Nx ") is digits — locale-independent — so keep parsing it from the label.
                 ParseNameAndCount(raw, out var count, out var name);
 
-                // Reward identity from the recipe row, not the localized text. row UiElement +0x540 →
-                // Expedition2Recipes_Row; +0x2c → reward BaseItemType (Id/meta +0x00, Name +0x20, art +0x78→+0x08).
+                // Use the recipe's BaseItemType rather than matching localized label text.
                 string metaId = string.Empty, ddsArt = string.Empty, recipeId = string.Empty;
                 var recipe = this.ReadPtr(row + RecipeRowBackPtrOffset);
                 if (recipe != IntPtr.Zero)
@@ -646,41 +727,36 @@ namespace RunecraftHelper
             if (u < 0x10000 || u > 0x7FFFFFFFFFFF) return string.Empty;
             var buf = new byte[maxChars * 2];
             if (!ReadProcessMemory(this.processHandle, ptr, buf, (uint)buf.Length, out var read)) return string.Empty;
-            int n = read / 2;
-            var sb = new StringBuilder(n);
-            for (int i = 0; i < n; i++)
-            {
-                char c = (char)BitConverter.ToUInt16(buf, i * 2);
-                if (c == '\0') break;
-                sb.Append(c);
-            }
-            return sb.ToString();
+            var chars = MemoryMarshal.Cast<byte, char>(buf.AsSpan(0, read));
+            var end = chars.IndexOf('\0');
+            return new string(end >= 0 ? chars[..end] : chars);
         }
 
         // ── Drawing (overlay) ─────────────────────────────────────────────
         //
-        // Instead of a separate ImGui window, the reward NAME the player already reads off the
-        // game's own panel (in their client language) is left untouched, and we paint just the
-        // PRICE onto the right edge of each visible row via the foreground draw list. Row screen
-        // rects are computed from each row UiElement's RelativePosition / scale chain — the exact
-        // arithmetic GameHelper's UiElementBase.Position uses (those APIs are internal to the GH
-        // assembly, so the math is mirrored here over the public UiElementBaseOffset struct).
-        // The horizontal letterbox cull offset (Core.GameCull) is also GH-internal and omitted;
-        // it is 0 on non-letterboxed displays (the common case).
-
-        // Per-frame cache of ancestor UiElementBaseOffsets. All visible rows share the same parent
-        // chain up to GameUi, so without this each row would re-read the whole chain. Cleared at the
-        // top of every DrawOverlay.
-        private readonly Dictionary<long, UiElementBaseOffset> frameBaseCache = new();
+        // The host resolves the shared container origin, including the viewport's
+        // PositionModifier (scroll) and horizontal letterboxing. Do not add scroll twice.
 
         // Scratch list of resolved rows, rebuilt each frame (kept as a field to avoid per-frame allocs).
         // Locked = this row is the sealed monolith's locked-in recipe (gold-bordered).
-        private readonly List<(Vector2 Pos, Vector2 Size, double Total, bool Locked, string Rune)> overlayRows = new();
+        // Two INDEPENDENT signals per row, deliberately not merged into one number:
+        //   BestPrice — highest reward price (green frame, unchanged behaviour);
+        //   BestRune  — this row's recipe would drop the best-valued rune on the monolith's gold
+        //               (propagating) socket → amber frame around the rune name, no figures.
+        // A row can carry either, both, or neither; the player weighs price against chain themselves.
+        private readonly List<(Vector2 Pos, Vector2 Size, double Total, bool Priced, bool Locked, string Rune, bool BestPrice, bool BestRune, uint RuneColor)> overlayRows = new();
 
         // Priced rows for the current frame (RowAddress + total), built BEFORE geometry is resolved so
         // the Relative-mode median is computed over the full priced set, independent of whether any
         // individual row's screen geometry read succeeds this frame. Locked: see overlayRows.
-        private readonly List<(IntPtr Addr, double Total, bool Locked, string Rune)> pricedScratch = new();
+        // RuneMult = the propagated rune's effective loot multiplier (1.0 = none / no rune), the ranking
+        // key for the BestRune frame. ChainRune distinguishes a chain-resolved propagating rune (tinted by
+        // its class) from the older glow-rune SCOUTING label, which keeps its plain amber.
+        // One panel row's overlay content. Priced says whether Total means anything: a row whose reward has
+        // no poe.ninja price still belongs here, because the RUNE it would propagate is knowledge of its own
+        // and does not come from the price. Tying the two together hid the rune on every unpriced row -- and
+        // on a panel of nothing but unpriced rewards (a rune-reward panel) it hid the whole overlay.
+        private readonly List<(IntPtr Addr, double Total, bool Priced, bool Locked, string Rune, double RuneMult, bool ChainRune)> rowScratch = new();
 
         // Last-good screen geometry per row UiElement. A single ReadProcessMemory miss on a live client
         // would otherwise blank or teleport that row's price for a frame; instead we reuse the previous
@@ -697,6 +773,11 @@ namespace RunecraftHelper
         private const uint ColorPriceBg = 0xE6000000u; // 90%-opaque black plate behind the price text
         private const uint ColorGold = 0xFF00D7FFu;     // gold border on the sealed monolith's locked row
         private const uint ColorGlowRune = 0xFF4DCCFFu;  // amber — watched-rune name after the price (matches the map label)
+        // Rune-chain tinting of that name, so "no good rune here" is distinguishable from "not working"
+        // without printing a single figure. Amber (above) = gains loot down the chain; grey = pure danger,
+        // no loot effect (most runes, and any rune absent from the weight table); red = a net cost to
+        // propagate (Wisdom's experience-only).
+        private const uint ColorRuneNeutral = 0xFF9A9A9Au;
 
         // Reward metaId of the locked recipe for the sealed monolith the open panel belongs to (the
         // closest monolith). Set each frame in DrawUI; a visible panel row whose MetaId matches gets a
@@ -711,51 +792,89 @@ namespace RunecraftHelper
         // alpha, computed live in DrawMonolithMapLabels.
         private const float MonolithMapBgAlpha = 0.55f;
 
-        private void DrawOverlay()
+        private void DrawOverlay(IntPtr panel)
         {
-            this.frameBaseCache.Clear();
             this.overlayRows.Clear();
+            if (!PluginUiElementReflection.TryGetAbsoluteRect(this.resolvedViewport, out var vpPos, out var vpSize) ||
+                !PluginUiElementReflection.TryGetAbsoluteRect(panel, out var origin, out var panelSize) ||
+                !this.TryReadUiBase(panel, out var container) ||
+                container.UnscaledSize.X <= 0 || container.UnscaledSize.Y <= 0) return;
 
-            // Re-read the viewport's scroll offset once per frame; it's added to each content row's
-            // position in TryGetUnscaledPosition so the rows (and their prices) track the scroll.
-            this.viewportScrollOffset = this.ReadScrollOffset(this.resolvedViewport);
+            var scale = panelSize / new Vector2(container.UnscaledSize.X, container.UnscaledSize.Y);
 
             // 1) Resolve prices first (lock-guarded, stable). The Relative-mode median is computed over
             //    this full priced set — NOT over the rows whose geometry happens to resolve this frame —
             //    so a transient geometry read miss can't shift the colour thresholds and flip every
             //    row green/yellow/red.
-            this.pricedScratch.Clear();
+            this.rowScratch.Clear();
             foreach (var r in this.recipes)
-                if (this.TryGetRecipePrice(in r, out var unit))
-                {
-                    // Match the locked row on metaId when it's available, else fall back to the reward
-                    // name (rune/SoulCore rewards have a blank live MetaId — see lockedPanelName).
-                    bool locked =
-                        (this.lockedPanelMetaId.Length > 0 &&
-                         string.Equals(r.MetaId, this.lockedPanelMetaId, StringComparison.Ordinal)) ||
-                        (this.lockedPanelName.Length > 0 &&
-                         string.Equals(r.Name, this.lockedPanelName, StringComparison.Ordinal));
-                    // Watched rune this recipe would place on the open monolith's glowing socket (empty if none).
-                    string rune = this.GlowRuneLabelForRecipe(r.Id);
-                    this.pricedScratch.Add((r.RowAddress, unit * Math.Max(1, r.Count), locked, rune));
-                }
-            if (this.pricedScratch.Count == 0) return;
+            {
+                bool priced = this.TryGetRecipePrice(in r, out var unit);
 
-            // Best reward = the highest-priced offered row (green frame below). Computed over the full
-            // priced set, independent of which rows' geometry resolves this frame.
+                // Match the locked row on metaId when it's available, else fall back to the reward
+                // name (rune/SoulCore rewards have a blank live MetaId -- see lockedPanelName).
+                bool locked =
+                    (this.lockedPanelMetaId.Length > 0 &&
+                     string.Equals(r.MetaId, this.lockedPanelMetaId, StringComparison.Ordinal)) ||
+                    (this.lockedPanelName.Length > 0 &&
+                     string.Equals(r.Name, this.lockedPanelName, StringComparison.Ordinal));
+                // Watched rune this recipe would place on the open monolith's glowing socket (empty if none).
+                string rune = this.GlowRuneLabelForRecipe(r.Id);
+                // Rune-chain: the gold socket is a POSITION, so we know which rune this recipe would
+                // propagate even before the player picks anything. Its label wins over the scouting one
+                // (it names the rune that actually propagates, not merely a watched one).
+                double runeMult = 1.0;
+                bool chainRune = this.TryGetPropagatedRuneForRecipeId(
+                    r.Id, out var pRune, out var pMult, out var pTaken);
+                if (chainRune)
+                {
+                    // Spell out WHY a strong-looking rune is drawn plain: it is already propagating in
+                    // this chain (locked in on another monolith, or on one detonated earlier), and the
+                    // same runeshape modifier does not stack with itself.
+                    rune = pTaken
+                        ? pRune + " " + this.L("panel.rune_taken", "(taken)")
+                        : pRune;
+                    runeMult = pMult;
+                }
+
+                // A row earns its place with EITHER piece of information. The rune matters most exactly
+                // where the price is missing: league runeshape rewards carry no poe.ninja price at all, so
+                // the panel the player is standing in front of was the one telling them nothing.
+                if (!priced && string.IsNullOrEmpty(rune)) continue;
+                this.rowScratch.Add((r.RowAddress, priced ? unit * Math.Max(1, r.Count) : 0.0,
+                                     priced, locked, rune, runeMult, chainRune));
+            }
+
+            if (this.rowScratch.Count == 0) return;
+
+            // Best PRICE (green frame below) — the highest-priced offered row, computed over the full priced
+            // set so it is independent of which rows' geometry resolves this frame.
             double bestTotal = double.NegativeInfinity;
-            foreach (var p in this.pricedScratch) if (p.Total > bestTotal) bestTotal = p.Total;
+            foreach (var p in this.rowScratch) if (p.Priced && p.Total > bestTotal) bestTotal = p.Total;
+
+            // Best RUNE (amber frame around the rune name) — the strongest rune any offered row can drop on
+            // the gold socket. Only a rune that actually gains loot qualifies (> 1.0), so a panel where the
+            // only propagatable rune is Wisdom (multiplier below 1) frames nothing. Ties frame all.
+            double bestRuneMult = 1.0;
+            foreach (var p in this.rowScratch) if (p.RuneMult > bestRuneMult) bestRuneMult = p.RuneMult;
 
             double median = 0;
             if (this.Settings.ColorMode == RewardColorMode.Relative)
-                median = MedianOf(this.pricedScratch);
+                median = MedianOf(this.rowScratch);
 
             // 2) Resolve each row's screen geometry, falling back to its last-good (pos, size) for a few
             //    frames on a read miss so the price doesn't blink out or teleport on a single bad read.
-            foreach (var (addr, total, locked, rune) in this.pricedScratch)
+            foreach (var (addr, total, priced, locked, rune, runeMult, chainRune) in this.rowScratch)
             {
-                if (!this.TryResolveRowGeometry(addr, out var pos, out var size)) continue;
-                this.overlayRows.Add((pos, size, total, locked, rune));
+                if (!this.TryResolveRowGeometry(addr, in container, origin, scale, out var pos, out var size)) continue;
+                bool bestPrice = priced && total >= bestTotal && bestTotal > double.NegativeInfinity;
+                bool bestRune = bestRuneMult > 1.0 && runeMult >= bestRuneMult;
+                // A scouting-only label keeps its plain amber; a chain-resolved rune is tinted by class.
+                uint runeColor = !chainRune ? ColorGlowRune
+                    : runeMult > 1.0 ? ColorGlowRune
+                    : runeMult < 1.0 ? ColorRed
+                    : ColorRuneNeutral;
+                this.overlayRows.Add((pos, size, total, priced, locked, rune, bestPrice, bestRune, runeColor));
             }
             if (this.overlayRows.Count == 0) return;
 
@@ -767,70 +886,72 @@ namespace RunecraftHelper
             var font = ImGui.GetFont();
             float ambient = ImGui.GetFontSize();
 
-            // Resolve the scroll viewport's screen rect — the fixed clip window (fp 0x00502EF7, the
-            // recipes-container's grandparent; see docs/re-findings.md §3). Rows scrolled out of this
-            // window still report IsVisible=true (the game clips them with a scissor rect, not the
-            // flag), so we drop any row whose vertical centre falls outside it. We clip only vertically:
-            // the X position is the user's to set via Price X offset, so it may intentionally sit
-            // outside the frame. If the viewport can't be resolved this frame, fall back to no clip.
-            Vector2 vpPos = default, vpSize = default;
-            bool haveClip = this.resolvedViewport != IntPtr.Zero &&
-                            this.TryResolveRowGeometry(this.resolvedViewport, out vpPos, out vpSize);
-            float clipTop = haveClip ? vpPos.Y : 0f;
-            float clipBottom = haveClip ? vpPos.Y + vpSize.Y : 0f;
-
+            // Scrolled-off rows still have the visible bit set.
             foreach (var row in this.overlayRows)
             {
-                // Vertical clip: drop rows whose centre is outside the viewport (scrolled off-list).
-                if (haveClip)
-                {
-                    float centreY = row.Pos.Y + row.Size.Y * 0.5f;
-                    if (centreY < clipTop || centreY > clipBottom) continue;
-                }
+                float centreY = row.Pos.Y + row.Size.Y * 0.5f;
+                if (centreY < vpPos.Y || centreY > vpPos.Y + vpSize.Y) continue;
 
-                var text = FormatExalted(row.Total);
-                uint color = this.PickColor(row.Total, median);
-
-                // Scale the price text to the row height so it reads at any UI scale.
+                // Scale the text to the row height so it reads at any UI scale.
                 float fontPx = Math.Clamp(row.Size.Y * 0.5f, 12f, 40f);
                 float k = fontPx / ambient;
-                var ts = ImGui.CalcTextSize(text) * k;
-                float padding = 6f * k;
-                float x = row.Pos.X + row.Size.X - ts.X - padding + this.Settings.OverlayXOffset;
-                float y = row.Pos.Y + (row.Size.Y - ts.Y) * 0.5f;
+                string text = row.Priced ? FormatExalted(row.Total) : string.Empty;
+
+                // An unpriced row occupies no width at the price anchor, so the rune plate below slides into
+                // the place the price box would have held -- the row's right end, where the eye already is.
+                var ts = row.Priced ? ImGui.CalcTextSize(text) * k : Vector2.Zero;
+                float lineH = ts.Y > 0f ? ts.Y : ImGui.CalcTextSize("0").Y * k;
+                // Names are right-aligned all the way to the row edge.
+                float x = row.Pos.X + row.Size.X + 10f * k + this.Settings.OverlayXOffset;
+                float y = row.Pos.Y + (row.Size.Y - lineH) * 0.5f;
                 var at = new Vector2(x, y);
                 var bgPad = new Vector2(4f * k, 2f * k);
-                drawList.AddRectFilled(at - bgPad, at + ts + bgPad, ColorPriceBg, 3f * k);
 
-                // Best reward: green frame. Drawn as an OUTER ring (offset beyond the gold box) so it never
-                // overlaps the locked-recipe gold frame — when the best row IS the locked row you see green
-                // outside + gold inside; otherwise each ring sits on its own row.
-                bool isBest = row.Total >= bestTotal && bestTotal > double.NegativeInfinity;
-                if (isBest)
+                if (row.Priced)
                 {
-                    var gp = bgPad + new Vector2(2f * k, 2f * k);
-                    drawList.AddRect(at - gp, at + ts + gp, ColorGreen, 4f * k, ImDrawFlags.None, 2f * k);
+                    uint color = this.PickColor(row.Total, median);
+                    drawList.AddRectFilled(at - bgPad, at + ts + bgPad, ColorPriceBg, 3f * k);
+
+                    // Best PRICE: green frame. Drawn as an OUTER ring (offset beyond the gold box) so it never
+                    // overlaps the locked-recipe gold frame -- when the best row IS the locked row you see green
+                    // outside + gold inside; otherwise each ring sits on its own row.
+                    if (row.BestPrice)
+                    {
+                        var gp = bgPad + new Vector2(2f * k, 2f * k);
+                        drawList.AddRect(at - gp, at + ts + gp, ColorGreen, 4f * k, ImDrawFlags.None, 2f * k);
+                    }
+
+                    if (row.Locked)
+                    {
+                        // Sealed monolith: ring the locked-in recipe's price box in gold so it's obvious
+                        // which of the listed combinations the monolith will actually produce.
+                        drawList.AddRect(at - bgPad, at + ts + bgPad, ColorGold, 3f * k, ImDrawFlags.None, 2f * k);
+                    }
+
+                    drawList.AddText(font, fontPx, at + new Vector2(1f, 1f), ColorShadow, text);
+                    drawList.AddText(font, fontPx, at, color, text);
                 }
 
-                if (row.Locked)
-                {
-                    // Sealed monolith: ring the locked-in recipe's price box in gold so it's obvious
-                    // which of the listed combinations the monolith will actually produce.
-                    drawList.AddRect(at - bgPad, at + ts + bgPad, ColorGold, 3f * k, ImDrawFlags.None, 2f * k);
-                }
-
-                drawList.AddText(font, fontPx, at + new Vector2(1f, 1f), ColorShadow, text);
-                drawList.AddText(font, fontPx, at, color, text);
-
-                // Glow-rune label: this recipe places a watched rune on the monolith's glowing socket — write
-                // its name AFTER the price, on its own transparent plate (same style as the price box).
+                // Glow-rune label: this recipe places a watched / propagating rune on the monolith's gold
+                // socket — write its NAME AFTER the price, on its own transparent plate (same style as the
+                // price box). No figures here on purpose: price and chain are two separate decisions, and
+                // mixing them into one number hid which was which.
                 if (!string.IsNullOrEmpty(row.Rune))
                 {
                     var rts = ImGui.CalcTextSize(row.Rune) * k;
-                    var rat = new Vector2(at.X + ts.X + bgPad.X + (8f * k), y);
+                    var rat = new Vector2(row.Priced ? at.X + ts.X + bgPad.X + (8f * k) : at.X, y);
                     drawList.AddRectFilled(rat - bgPad, rat + rts + bgPad, ColorPriceBg, 3f * k);
+
+                    // Best rune: ring the NAME plate in the rune text's own colour, mirroring the green
+                    // price ring. Green says "most valuable reward", amber says "strongest chain rune" —
+                    // the two can land on different rows, which is exactly the trade-off to see.
+                    if (row.BestRune)
+                        drawList.AddRect(rat - bgPad, rat + rts + bgPad, ColorGlowRune, 3f * k, ImDrawFlags.None, 2f * k);
+                    else if (row.Locked && !row.Priced)
+                        drawList.AddRect(rat - bgPad, rat + rts + bgPad, ColorGold, 3f * k, ImDrawFlags.None, 2f * k);
+
                     drawList.AddText(font, fontPx, rat + new Vector2(1f, 1f), ColorShadow, row.Rune);
-                    drawList.AddText(font, fontPx, rat, ColorGlowRune, row.Rune);
+                    drawList.AddText(font, fontPx, rat, row.RuneColor, row.Rune);
                 }
             }
         }
@@ -839,7 +960,8 @@ namespace RunecraftHelper
         // drawn) only when the read fails AND there is no fresh last-good to reuse, or when the game
         // reports the row hidden (read succeeded) — the latter is dropped at once so a scrolled-off row
         // never ghosts.
-        private bool TryResolveRowGeometry(IntPtr addr, out Vector2 pos, out Vector2 size)
+        private bool TryResolveRowGeometry(IntPtr addr, in UiElementBaseOffset container,
+            Vector2 origin, Vector2 scale, out Vector2 pos, out Vector2 size)
         {
             pos = default;
             size = default;
@@ -850,13 +972,24 @@ namespace RunecraftHelper
             {
                 if ((el.Flags & IsVisibleMask) == 0) { this.lastGoodGeom.Remove(key); return false; }
 
-                var s = this.ScaledSize(in el);
-                if (s.X > 1f && s.Y > 1f &&
-                    this.TryScreenPosition(in el, out var p) && !float.IsNaN(p.X) && !float.IsNaN(p.Y))
+                // Direct children share the container scale. Only walk the whole
+                // parent chain again if the game gives a row its own scale.
+                if (el.ScaleIndex == container.ScaleIndex && el.LocalScaleMultiplier == container.LocalScaleMultiplier)
                 {
-                    pos = p;
-                    size = s;
-                    this.lastGoodGeom[key] = (p, s, 0);
+                    var offset = new Vector2(el.RelativePosition.X, el.RelativePosition.Y);
+                    if (UiElementBaseFuncs.ShouldModifyPos(el.Flags))
+                        offset += new Vector2(container.PositionModifier.X, container.PositionModifier.Y);
+                    pos = origin + offset * scale;
+                    size = new Vector2(el.UnscaledSize.X, el.UnscaledSize.Y) * scale;
+                }
+                else if (!PluginUiElementReflection.TryGetAbsoluteRect(addr, out pos, out size))
+                {
+                    size = default;
+                }
+
+                if (size.X > 1f && size.Y > 1f && float.IsFinite(pos.X) && float.IsFinite(pos.Y))
+                {
+                    this.lastGoodGeom[key] = (pos, size, 0);
                     return true;
                 }
                 // read OK but geometry invalid (e.g. an ancestor read failed mid-chain) → reuse last-good
@@ -893,111 +1026,14 @@ namespace RunecraftHelper
             }
         }
 
-        private static double MedianOf(List<(IntPtr Addr, double Total, bool Locked, string Rune)> rows)
+        // Median of the PRICED rows only -- the relative-colour thresholds compare prices, and an unpriced
+        // row's Total is 0, which would drag the median down and tint the real prices green.
+        private double MedianOf(
+            List<(IntPtr Addr, double Total, bool Priced, bool Locked, string Rune, double RuneMult, bool ChainRune)> rows)
         {
-            var arr = new double[rows.Count];
-            for (int i = 0; i < arr.Length; i++) arr[i] = rows[i].Total;
-            Array.Sort(arr);
-            int n = arr.Length;
-            return n % 2 == 1 ? arr[n / 2] : (arr[n / 2 - 1] + arr[n / 2]) * 0.5;
-        }
-
-        // ── UiElement screen geometry (mirrors GameHelper.UiElementBase.Position / Size) ──────
-
-        // The game's per-axis window scale, replicated from GameHelper.GameWindowScale.GetScaleValue
-        // (which is internal). v1 is the width ratio, v2 the height ratio vs. the 2560×1600 base UI
-        // resolution; ScaleIndex selects which pair applies. The letterbox cull term is omitted (0
-        // on non-letterboxed displays).
-        private static (float W, float H) ScaleValue(byte index, float multiplier)
-        {
-            var io = ImGui.GetIO();
-            float v1 = io.DisplaySize.X / (float)UiElementBaseFuncs.BaseResolution.X;
-            float v2 = io.DisplaySize.Y / (float)UiElementBaseFuncs.BaseResolution.Y;
-            float w = multiplier, h = multiplier;
-            switch (index)
-            {
-                case 1: w *= v1; h *= v1; break;
-                case 2: w *= v2; h *= v2; break;
-                case 3: w *= v1; h *= v2; break;
-            }
-            return (w, h);
-        }
-
-        private Vector2 ScaledSize(in UiElementBaseOffset el)
-        {
-            var (w, h) = ScaleValue(el.ScaleIndex, el.LocalScaleMultiplier);
-            return new Vector2(el.UnscaledSize.X * w, el.UnscaledSize.Y * h);
-        }
-
-        private bool TryScreenPosition(in UiElementBaseOffset el, out Vector2 screen)
-        {
-            if (!this.TryGetUnscaledPosition(in el, 0, out var p))
-            {
-                screen = default;
-                return false;
-            }
-
-            var (w, h) = ScaleValue(el.ScaleIndex, el.LocalScaleMultiplier);
-            screen = new Vector2(p.X * w, p.Y * h);
-            return true;
-        }
-
-        // Recursive parent-chain walk — the exact arithmetic of UiElementBase.GetUnScaledPosition.
-        // Returns false when an ancestor read FAILS, so the caller keeps the last-good position instead
-        // of drawing the half-resolved local coordinate (which would teleport the price to the wrong
-        // spot for a frame). Reaching the root (ParentPtr == 0) is success, not failure.
-        private bool TryGetUnscaledPosition(in UiElementBaseOffset el, int depth, out Vector2 pos)
-        {
-            var local = new Vector2(el.RelativePosition.X, el.RelativePosition.Y);
-            if (el.ParentPtr == IntPtr.Zero || depth >= 64)
-            {
-                pos = local;
-                return true;
-            }
-
-            if (!this.TryReadBaseCached(el.ParentPtr, out var parent))
-            {
-                pos = local;
-                return false;
-            }
-
-            if (!this.TryGetUnscaledPosition(in parent, depth + 1, out var parentPos))
-            {
-                pos = local;
-                return false;
-            }
-
-            if (UiElementBaseFuncs.ShouldModifyPos(el.Flags))
-                parentPos += new Vector2(parent.PositionModifier.X, parent.PositionModifier.Y);
-
-            // Scroll: the recipes list is a fixed-size mask (the resolved viewport) whose content child
-            // is translated by a scroll offset at +0x120 — NOT by RelativePosition/PositionModifier
-            // (verified live, docs/re-findings.md §3). Add it ONLY for the viewport's direct content
-            // child; without it every row sits at its unscrolled position and prices freeze on scroll.
-            if (el.ParentPtr == this.resolvedViewport)
-                parentPos += this.viewportScrollOffset;
-
-            if (parent.ScaleIndex == el.ScaleIndex &&
-                parent.LocalScaleMultiplier == el.LocalScaleMultiplier)
-            {
-                pos = parentPos + local;
-                return true;
-            }
-
-            var (psw, psh) = ScaleValue(parent.ScaleIndex, parent.LocalScaleMultiplier);
-            var (msw, msh) = ScaleValue(el.ScaleIndex, el.LocalScaleMultiplier);
-            pos = new Vector2(
-                parentPos.X * psw / msw + local.X,
-                parentPos.Y * psh / msh + local.Y);
-            return true;
-        }
-
-        private bool TryReadBaseCached(IntPtr addr, out UiElementBaseOffset ui)
-        {
-            if (this.frameBaseCache.TryGetValue((long)addr, out ui)) return true;
-            if (!this.TryReadUiBase(addr, out ui)) return false;
-            this.frameBaseCache[(long)addr] = ui;
-            return true;
+            this.monoPriceScratch.Clear();
+            foreach (var r in rows) if (r.Priced) this.monoPriceScratch.Add(r.Total);
+            return MedianOfDoubles(this.monoPriceScratch);
         }
 
         private static readonly int UiBaseSize =
@@ -1014,18 +1050,6 @@ namespace RunecraftHelper
                 return false;
             ui = System.Runtime.InteropServices.MemoryMarshal.Read<UiElementBaseOffset>(this.uiBaseBuf);
             return true;
-        }
-
-        // Read a UiElement's scroll content offset (+0x120, two floats). Read directly off the element
-        // rather than through the marshalled UiElementBaseOffset so the plugin doesn't depend on that
-        // GameHelper struct carrying the field — keeps it working across GH versions.
-        private Vector2 ReadScrollOffset(IntPtr addr)
-        {
-            if (addr == IntPtr.Zero) return Vector2.Zero;
-            var buf = new byte[8];
-            if (!ReadProcessMemory(this.processHandle, addr + ScrollOffsetFieldOffset, buf, (uint)buf.Length, out _))
-                return Vector2.Zero;
-            return new Vector2(BitConverter.ToSingle(buf, 0), BitConverter.ToSingle(buf, 4));
         }
 
         // ── Parsing / formatting ─────────────────────────────────────────
@@ -1304,6 +1328,10 @@ namespace RunecraftHelper
             }
 
             this.handlePid = 0;
+            this.coopPanelRoot = IntPtr.Zero;
+            this.coopPanelSearch.Clear();
+            this.coopPlayerKey = default;
+            this.coopPlayerNextTicks = 0;
             this.lastGoodGeom.Clear();
             this.localizedRewardNameScan?.Dispose();
             this.localizedRewardNameScan = null;
@@ -1320,18 +1348,15 @@ namespace RunecraftHelper
         {
             flags = 0;
             if (addr == IntPtr.Zero) return false;
-            var buf = new byte[4];
-            if (!ReadProcessMemory(this.processHandle, addr + UiElementFlagsOffset, buf, (uint)buf.Length, out _)) return false;
-            flags = BitConverter.ToUInt32(buf, 0);
-            return true;
+            return ReadProcessMemory(this.processHandle, addr + UiElementFlagsOffset, out flags, sizeof(uint), out var read)
+                && read == sizeof(uint);
         }
 
         private IntPtr ReadPtr(IntPtr addr)
         {
             if (addr == IntPtr.Zero) return IntPtr.Zero;
-            var buf = new byte[8];
-            if (!ReadProcessMemory(this.processHandle, addr, buf, (uint)buf.Length, out _)) return IntPtr.Zero;
-            return (IntPtr)BitConverter.ToInt64(buf, 0);
+            return ReadProcessMemory(this.processHandle, addr, out IntPtr value, (uint)IntPtr.Size, out var read)
+                && read == (nuint)IntPtr.Size ? value : IntPtr.Zero;
         }
 
         private bool TryReadStdVector(IntPtr addr, out IntPtr first, out IntPtr last)
@@ -1409,6 +1434,12 @@ namespace RunecraftHelper
             return Encoding.ASCII.GetString(outBuf);
         }
 
+        private string ReadLabelText(IntPtr label)
+        {
+            var rendered = this.ReadStdWString(label + RenderedTextOffset);
+            return rendered.Length != 0 ? rendered : this.ReadStdWString(label + NameWStringOffset);
+        }
+
         // MSVC std::wstring: buffer ptr at +0x00 (or 8 chars inline if cap < 8), length at +0x10, capacity at +0x18.
         private string ReadStdWString(IntPtr addr)
         {
@@ -1448,6 +1479,12 @@ namespace RunecraftHelper
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, uint dwSize, out int lpNumberOfBytesRead);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadProcessMemory(IntPtr process, IntPtr address, out uint value, uint size, out nuint read);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadProcessMemory(IntPtr process, IntPtr address, out IntPtr value, uint size, out nuint read);
+
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
@@ -1456,5 +1493,107 @@ namespace RunecraftHelper
         // DdsArt: .dds art filename = poe.ninja image-id (fallback price key).
         // Name: localized reward name — kept only as an English-client price fallback, never shown.
         private readonly record struct Recipe(int Count, IntPtr RowAddress, string MetaId, string DdsArt, string Name, string Id);
+
+        // ── Local co-op ───────────────────────────────────────────────────
+
+        // PoE2's couch co-op runs both players on ONE client sharing ONE camera (it is not split
+        // screen), so the camera stops following the local player alone and an overlay anchored on
+        // them is offset by half the gap between the two. Detection mirrors Radar's shipped
+        // implementation exactly, so both plugins agree about when co-op is on.
+        //
+        // The midpoint itself is INHERITED EMPIRICAL knowledge, not a documented rule: upstream's
+        // author tested it (Radar's own tooltip says "midpoint of P1 and P2"). What GGG actually
+        // documents is only that the camera zooms out as the players separate, up to a cap past
+        // which a player can leave the frame. If labels drift in co-op, re-derive this first.
+        //
+        // Share one lookup across overlays. Track the second player by key and
+        // throttle discovery so solo controller users don't scan every frame.
+        private void UpdateCoopState()
+        {
+            this.coopActive = false;
+            this.coopOtherKnown = false;
+
+            if (this.Settings.AutoDetectCoopMode && !Core.GHSettings.EnableControllerMode) return;
+
+            var area = Core.States.InGameStateObject.CurrentAreaInstance;
+            if (area?.Player == null || !area.Player.TryGetComponent<Render>(out var playerRender))
+                return;
+
+            if (!area.AwakeEntities.TryGetValue(this.coopPlayerKey, out var playerOther) ||
+                !playerOther.IsValid || playerOther.EntitySubtype != EntitySubtypes.PlayerOther)
+            {
+                playerOther = null;
+                if (Environment.TickCount64 >= this.coopPlayerNextTicks)
+                {
+                    this.coopPlayerNextTicks = Environment.TickCount64 + CoopSearchIntervalMs;
+                    foreach (var pair in area.AwakeEntities)
+                    {
+                        if (!pair.Value.IsValid || pair.Value.EntitySubtype != EntitySubtypes.PlayerOther) continue;
+                        this.coopPlayerKey = pair.Key;
+                        playerOther = pair.Value;
+                        break;
+                    }
+                }
+            }
+
+            if (!this.IsLocalCoopActive(playerRender, playerOther != null))
+                return;
+
+            this.coopActive = true;
+            if (playerOther != null && playerOther.TryGetComponent<Render>(out var otherRender))
+            {
+                this.coopOtherPos = new Vector2(otherRender.GridPosition.X, otherRender.GridPosition.Y);
+                this.coopOtherHeight = otherRender.TerrainHeight;
+                this.coopOtherKnown = true;
+            }
+        }
+
+        // Verbatim from Radar: local co-op needs controller mode and a second player, and shows
+        // itself by the local player NOT sitting at the centre of the screen the way they always do
+        // in single player.
+        private bool IsLocalCoopActive(Render playerRender, bool hasOtherPlayer)
+        {
+            if (!this.Settings.AutoDetectCoopMode)
+                return this.Settings.EnableCoopMode;
+
+            if (!hasOtherPlayer)
+                return false;
+
+            var worldData = Core.States.InGameStateObject.CurrentWorldInstance;
+            if (worldData == null || worldData.Address == IntPtr.Zero)
+                return false;
+
+            var screenPos = worldData.WorldToScreen(playerRender.WorldPosition, playerRender.TerrainHeight);
+            if (screenPos == Vector2.Zero)
+                return false;
+
+            var screenCenter = new Vector2(
+                Core.Process.WindowArea.Width / 2f,
+                Core.Process.WindowArea.Height / 2f);
+            return Vector2.Distance(screenPos, screenCenter) > CoopOffCentrePx;
+        }
+
+        // Where the large-map overlays should project from: the local player, or the midpoint of both
+        // players while local co-op is active. False when there is no player to read at all.
+        private bool GetTrackingPosAndHeight(out Vector2 trackingPos, out float trackingHeight)
+        {
+            trackingPos = Vector2.Zero;
+            trackingHeight = 0f;
+
+            var area = Core.States.InGameStateObject.CurrentAreaInstance;
+            if (area?.Player == null || !area.Player.TryGetComponent<Render>(out var playerRender))
+                return false;
+
+            trackingPos = new Vector2(playerRender.GridPosition.X, playerRender.GridPosition.Y);
+            trackingHeight = playerRender.TerrainHeight;
+
+            if (this.coopActive && this.coopOtherKnown)
+            {
+                trackingPos = (trackingPos + this.coopOtherPos) / 2f;
+                trackingHeight = (trackingHeight + this.coopOtherHeight) / 2f;
+            }
+
+            return true;
+        }
     }
 }

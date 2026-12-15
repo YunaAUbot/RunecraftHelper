@@ -5,8 +5,11 @@
     <IsTestProject>true</IsTestProject>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <GameHelperHostRoot Condition="'$(GameHelperHostRoot)' == ''">$(GAMEHELPER2_HOST_ROOT)</GameHelperHostRoot>
+    <GameHelperHostRoot Condition="'$(GameHelperHostRoot)' == ''">../../..</GameHelperHostRoot>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4"><PrivateAssets>all</PrivateAssets></PackageReference>
@@ -17,7 +20,8 @@
     <Compile Include="../RunecraftFrameWorkPolicy.cs" Link="Production/RunecraftFrameWorkPolicy.cs" />
   </ItemGroup>
   <ItemGroup>
-    <Compile Include="../LineWalker.cs" Link="Production/LineWalker.cs" />
-    <Compile Include="../WalkablePathfinder.cs" Link="Production/WalkablePathfinder.cs" />
+    <Compile Include="$(GameHelperHostRoot)/renderer-src/ClickableTransparentOverlay/ClickableTransparentOverlay/Win32/User32.cs" Link="Production/User32.cs" />
+    <Compile Include="$(GameHelperHostRoot)/GameHelper/Navigation/LineWalker.cs" Link="Production/LineWalker.cs" />
+    <Compile Include="$(GameHelperHostRoot)/GameHelper/Navigation/WalkablePathfinder.cs" Link="Production/WalkablePathfinder.cs" />
   </ItemGroup>
 </Project>

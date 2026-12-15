@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory(prefix='runecrafthelper-import-check-') as temp
     repo = Path(temporary)
     shutil.copytree(ROOT, repo, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns('.git', 'bin', 'obj', 'dist', '__pycache__'))
-    for folder in ('test/probe', 'test/tools/probe', 'test/obj', 'test/bin',
+    for folder in ('test/probe', 'test/tools/probe', 'test/obj', 'test/bin', 'Sim/probe',
                    'tools/probe', 'tools/obj', 'tools/bin', 'Domain/obj', 'Domain/bin', 'Data/obj', 'Data/bin', 'icons/obj', 'Localization/bin'):
         path = repo / folder
         path.mkdir(parents=True, exist_ok=True)
@@ -69,10 +69,10 @@ with tempfile.TemporaryDirectory(prefix='runecrafthelper-import-check-') as temp
     for kind, items in evaluated['Items'].items():
         for item in items:
             parts = Path(item['Identity'].replace('\\', '/')).parts
-            assert not any(p in ('test', 'tools', 'obj', 'bin') for p in parts), (kind, parts)
+            assert not any(p in ('test', 'tools', 'Sim', 'obj', 'bin') for p in parts), (kind, parts)
     compiled = {i['Identity'].replace('\\', '/') for i in evaluated['Items']['Compile']}
     expected = {p.relative_to(repo).as_posix() for p in repo.rglob('*.cs')
-                if not any(part in ('test', 'tools', 'obj', 'bin') for part in p.relative_to(repo).parts)}
+                if not any(part in ('test', 'tools', 'Sim', 'obj', 'bin') for part in p.relative_to(repo).parts)}
     assert compiled == expected, (compiled - expected, expected - compiled)
     copied = {item['Identity'].replace('\\', '/')
               for kind in ('None', 'Content') for item in evaluated['Items'][kind]

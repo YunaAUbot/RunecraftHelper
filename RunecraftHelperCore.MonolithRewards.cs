@@ -45,6 +45,14 @@ namespace RunecraftHelper
         // and the current league's standalone "additional" monolith=0. Used to drop the foreigner from
         // the route (see EnumerateMonoliths). NOT reward-based — it's the game's own monolith-type field.
         private const int StationRecipeModeOffset = 0x58;
+        // Server byte "the runes on this station are EMPOWERED" — i.e. a Power rune is already in effect /
+        // was propagated into this station. Read verbatim from the net-state (RuneStation_DeserializeNetState
+        // op0, right after +0x5c). Ghidra-confirmed via Expedition2_SetRowRunesEmpowered (0x14061d900,
+        // 0.5.4FHF): the panel draws every rune slot with its EMPOWERED art when
+        //     (selected recipe contains Expedition2Runes index 0x20 == "Power")  OR  (byte +0x5d != 0)
+        // so the client does expose Power-in-chain — no need to ask the player. Used by the rune-chain
+        // valuation (RunecraftHelperCore.RuneChain.cs).
+        private const int StationRunesEmpoweredOffset = 0x5d;
         // → listener registered by the open Runeshape Combinations panel (an in-module vtable ptr). Set
         // only while THIS station's panel is open, null otherwise — the direct "which monolith is the
         // player browsing" signal (distance/SM-range don't discriminate; several monoliths cluster and
@@ -61,7 +69,7 @@ namespace RunecraftHelper
         // 104 bytes (dump logs "Expedition2Runes ROWLEN 104!=schema 108"); the in-memory rune table
         // mirrors the .dat layout, so the live stride is now 0x68. Re-verified live: (rowPtr−tableBase)
         // = 0x9C0 = 24 × 0x68 exactly (0x6c would be misaligned).
-        private const int ExpeditionRuneStride = 0x68;
+        private const int ExpeditionRuneStride = 0x7C; // 1.0: 0x68 -> 0x7C (Expedition2Runes getRowByIndex; dat dump rowlen 124, still 34 rows)
         private const int RuneCount = 34;                  // Expedition2Runes rows 0..33
 
         // All 34 rune names, index-aligned with Expedition2Runes rows (fallback for runeNames, and the
@@ -115,24 +123,72 @@ namespace RunecraftHelper
             ["Bait"] = "filler (no monster buff)",
         };
 
-        // Watch-table rows the user can toggle off but not delete (seeded on first use).
-        private static readonly string[] DefaultGlowRuneNames = { "Time", "Death", "Bond", "Power", "Opulent" };
+        // Cap on how many propagating runes one map label lists (joined with " | "). An UNTOUCHED monolith
+        // can roll many different runes onto its gold socket, and the label sits over the map — so show only
+        // the best few. Once a recipe is picked (or the recommender chooses one) the list collapses to what
+        // actually propagates.
+        private const int MaxGlowRuneLabels = 3;
 
         // Rune display name for an Expedition2Runes index (json map first, static fallback).
         private string? RuneNameByIndex(int idx) =>
             this.runeNames.TryGetValue(idx, out var nm) ? nm
             : (idx >= 0 && idx < AllRuneNames.Length ? AllRuneNames[idx] : null);
 
-        // Ensure the default glow-rune rows exist (add any missing default; never resets existing show/weight,
-        // so a default that was toggled off stays off). Guarantees defaults can't be lost from the table.
-        private void EnsureGlowRuneDefaults()
+        private List<MonoRecipe> monolithRecipes = new();
+
+        // AreaInstance -> std::vector<i32> of this area’s content tags, the set HF9 intersects a
+        // gated recipe against (the panel copies it from here before calling the offer builder).
+        // Live: an Expedition logbook area holds exactly one entry, 54 — the tag the logbook recipe
+        // requires. NB this sits in AreaInstance’s early region, the one that took -8 in 0.5.5, so
+        // re-derive it rather than shifting it blindly on the next patch.
+        private const int AreaContentTagsVecOffset = 0x110;  // 1.0: 0x100 -> 0x110.  // 2026-11-07 patch: 0xF8 -> 0x100 (early region +8), verified live
+
+        private readonly HashSet<int> areaContentTags = new();
+        private string areaContentTagsHash = string.Empty;   // area hash the set was read for
+        private bool areaContentTagsOk;        // false => read failed => gate is not enforced
+
+        // Refreshes areaContentTags when the area changes. Deliberately FAIL-SAFE: on any doubt the
+        // set is marked unusable and BuildCandidates stops enforcing the gate, i.e. it degrades to
+        // pre-HF9 behaviour (one recipe possibly over-offered) rather than silently dropping
+        // recipes. Two offsets broke silently in this very file during 0.5.5, so the outcome of a
+        // bad read must be visible (expScanStatus) and harmless, never a quiet empty list.
+        private void RefreshAreaContentTags()
         {
-            foreach (var name in DefaultGlowRuneNames)
-                if (!this.Settings.GlowRunes.Exists(g => string.Equals(g.Rune, name, StringComparison.Ordinal)))
-                    this.Settings.GlowRunes.Add(new GlowRuneEntry { Rune = name, Weight = 100f, Show = true });
+            var area = Core.States.InGameStateObject.CurrentAreaInstance;
+            if (area == null || area.Address == IntPtr.Zero)
+            {
+                this.areaContentTagsOk = false;
+                return;
+            }
+
+            var hash = area.AreaHash ?? string.Empty;
+            if (this.areaContentTagsOk && hash == this.areaContentTagsHash) return;
+
+            // A failed read allows every tag. Drop those cached offers before retrying.
+            this.candidateRecipes.Clear();
+            this.areaContentTagsHash = hash;
+            this.areaContentTags.Clear();
+            this.areaContentTagsOk = false;
+
+            if (!this.TryReadStdVector(area.Address + AreaContentTagsVecOffset, out var first, out var last))
+                return;
+
+            long span = (long)last - (long)first;
+            if (span < 0 || (span % 4) != 0 || span > 4096) return;   // 1024-tag sanity cap
+            if (span == 0)
+            {
+                this.areaContentTagsOk = true;   // a genuinely tagless area: gate applies, set empty
+                return;
+            }
+
+            var buf = new byte[span];
+            if (!ReadProcessMemory(this.processHandle, first, buf, (uint)buf.Length, out _)) return;
+            for (int off = 0; off + 4 <= buf.Length; off += 4)
+                this.areaContentTags.Add(BitConverter.ToInt32(buf, off));
+
+            this.areaContentTagsOk = true;
         }
 
-        private List<MonoRecipe> monolithRecipes = new();
         private readonly Dictionary<(int Rune, int Position), List<MonoRecipe>> recipesByAnchor = new();
         private readonly Dictionary<(int Rune, int Position, int Holes, int Level, bool Unique), List<MonoRecipe>> candidateRecipes = new();
         private IEnumerator<MonoView?>? monolithScan;
@@ -140,6 +196,19 @@ namespace RunecraftHelper
         private string monolithArea = string.Empty;
         private IntPtr monolithAreaAddress;
         private long lastMonolithPump;
+        private readonly Dictionary<string, MonoRecipe> recipesById = new(StringComparer.Ordinal);
+
+        // True when `rec` may be offered in the current area. Ungated recipes (the overwhelming
+        // majority) always pass, and so does everything if the tag read failed.
+        private bool AreaAllowsRecipe(MonoRecipe rec)
+        {
+            var tags = rec.areaTags;
+            if (tags == null || tags.Count == 0) return true;
+            if (!this.areaContentTagsOk) return true;
+            for (int i = 0; i < tags.Count; i++)
+                if (this.areaContentTags.Contains(tags[i])) return true;
+            return false;
+        }
         private readonly List<double> monoPriceScratch = new(); // per-reward totals → row-total colour median
         private Dictionary<int, string> runeNames = new();
         // (anchorRune, pos1based, size) → min area level at which that partial size is offered.
@@ -164,9 +233,11 @@ namespace RunecraftHelper
                 if (file?.recipes == null) return false;
                 this.monolithRecipes = file.recipes;
                 this.recipesByAnchor.Clear();
+                this.recipesById.Clear();
                 this.candidateRecipes.Clear();
                 foreach (var recipe in this.monolithRecipes)
                 {
+                    this.recipesById.TryAdd(recipe.id, recipe);
                     if (recipe.runeIdx == null) continue;
                     for (var position = 0; position < recipe.runeIdx.Count; position++)
                     {
@@ -214,15 +285,14 @@ namespace RunecraftHelper
                     this.Settings.ShowWindow))
                 this.BuildMetaToLocalNameIfNeeded();
 
-            // Seed the default watched glow-runes if the table is empty / missing a default.
-            this.EnsureGlowRuneDefaults();
-
             this.RefreshMonoliths();
 
             // Map value labels: optionally suppressed while the Runeshape Combinations panel is open so
-            // they don't clutter the map on top of the panel's own per-recipe overlay.
+            // they don't clutter the map on top of the panel's own per-recipe overlay, and always
+            // suppressed while a large game panel covers the screen (see IsAnyLargePanelOpen).
             bool drawMap = (this.Settings.DrawMonolithValueOnMap || this.Settings.ShowGlowRunes) &&
-                !(this.Settings.HideMapValueWhenPanelOpen && combinationsPanelOpen);
+                !(this.Settings.HideMapValueWhenPanelOpen && combinationsPanelOpen) &&
+                !IsAnyLargePanelOpen;
             if (drawMap) this.DrawMonolithMapLabels();
             if (this.Settings.ShowMonolithRewards) this.DrawMonolithRewardsWindow();
             if (this.Settings.ShowWindow)
@@ -230,6 +300,10 @@ namespace RunecraftHelper
                 this.DrawMonolithDebugWindow();
                 this.DrawOverlayRowsDebugWindow();
             }
+
+            // Outside both toggles: once a report is open it must stay reachable even if the user
+            // closes the window that produced it.
+            this.DrawBugReportWindow();
         }
 
         // Camera rotation of the in-game map, mirrored from Radar.Helper.CameraAngle.
@@ -249,10 +323,7 @@ namespace RunecraftHelper
             var largeMap = gameUi.LargeMap;
             if (largeMap == null || !largeMap.IsVisible || gameUi.WorldMapPanel.IsVisible) return;
 
-            var area = Core.States.InGameStateObject.CurrentAreaInstance;
-            if (area?.Player == null || !area.Player.TryGetComponent<Render>(out var playerRender)) return;
-            var trackingPos = new Vector2(playerRender.GridPosition.X, playerRender.GridPosition.Y);
-            float trackingHeight = playerRender.TerrainHeight;
+            if (!this.GetTrackingPosAndHeight(out var trackingPos, out var trackingHeight)) return;
 
             // Diagonal length (UpdateLargeMapDetails): base-resolution diagonal scaled by the map's height.
             var baseRes = UiElementBaseFuncs.BaseResolution;
@@ -275,7 +346,7 @@ namespace RunecraftHelper
             var dl = ImGui.GetForegroundDrawList();
             var font = ImGui.GetFont();
             float ambient = ImGui.GetFontSize();
-            float fontPx = ambient * 1.5f;
+            float fontPx = ambient * Math.Clamp(this.Settings.MapLabelFontScale, 0.5f, 3f);
             float k = fontPx / ambient;
 
             // maxBest across visible monoliths — needed by the ColorMode=Relative header tint so the map
@@ -300,8 +371,22 @@ namespace RunecraftHelper
                 if (!v.HasPos) continue;
                 if (v.Activated == 5) continue;   // standalone foreigner already running — its price is moot, hide the label
 
-                bool hasPrice = showPrice && v.Best > 0;
-                bool hasGlow = showGlow && v.GlowRuneLabels.Count > 0;
+                // The rune goes into the PRICE row, never onto the glow row above it: a committed
+                // monolith's glow row can only ever list runes of that same committed recipe, so the two
+                // would say the same thing twice. The price row is also the better home -- it carries the
+                // socket count, and it is drawn even when the rune is not worth propagating (the glow row
+                // filters those out, and "what was chosen" is a fact either way). So the glow row is
+                // suppressed whenever the price row took the rune over.
+                string runeName = string.Empty;
+                uint runeCol = 0;
+                var runeMode = showPrice && this.Settings.ShowChosenRuneOnMap
+                    ? this.ResolveMapRune(v, out runeName, out runeCol)
+                    : MapRuneMode.None;
+
+                // A monolith whose committed recipe has no price at all now draws a label too, where before
+                // it drew nothing: naming the rune is exactly the case this feature exists for.
+                bool hasPrice = showPrice && (runeMode == MapRuneMode.Replace || v.Best > 0);
+                bool hasGlow = showGlow && runeMode == MapRuneMode.None && v.GlowRuneLabels.Count > 0;
                 if (!hasPrice && !hasGlow) continue;
 
                 // DeltaInWorldToMapDelta replicated (Radar.Helper).
@@ -315,35 +400,80 @@ namespace RunecraftHelper
 
                 if (hasPrice)
                 {
-                    // Same tint as the rewards-window header (shared helper); untinted → white on the map.
-                    uint col = this.MonolithValueColor(v.Best, maxBest, out _);
-                    var text = $"{v.Best:F0} ex";
-                    var ts = ImGui.CalcTextSize(text) * k;
-                    var at = new Vector2(screen.X - (ts.X * 0.5f), priceTopY);
+                    // Built as coloured SEGMENTS rather than as one string: a sealed monolith's label
+                    // carries a price AND a rune, and each wants its own tint -- the price relative to the
+                    // best on screen, the rune by its chain class. A single colour for both would make one
+                    // of them lie. The plate and the centring are computed over the joined width, so the
+                    // one-segment case stays pixel-identical to the label this replaced.
+                    //
+                    // "[5] 49 ex" / "[5] Opulent" / "[5] 49 ex | Opulent" -- sockets in brackets ahead of
+                    // the body, dropped when HoleCount is unresolved (0): a bracketed zero would claim the
+                    // monolith HAS no sockets, which is a different statement from "we could not read it".
+                    var parts = this.mapLabelParts;
+                    parts.Clear();
+                    string head = this.Settings.ShowHoleCountOnMap && v.HoleCount > 0
+                        ? $"[{v.HoleCount}] "
+                        : string.Empty;
+
+                    if (runeMode == MapRuneMode.Replace)
+                    {
+                        // The price is absent here, not merely recoloured: it is the thing that misleads.
+                        var t = head + runeName;
+                        parts.Add((t, runeCol, ImGui.CalcTextSize(t).X * k));
+                    }
+                    else
+                    {
+                        // Same tint as the rewards-window header (shared helper); untinted → white.
+                        var t = $"{head}{v.Best:F0} ex";
+                        parts.Add((t, this.MonolithValueColor(v.Best, maxBest, out _),
+                                   ImGui.CalcTextSize(t).X * k));
+                        if (runeMode == MapRuneMode.Append)
+                        {
+                            parts.Add((MapLabelSeparator, ColorRuneNeutral,
+                                       ImGui.CalcTextSize(MapLabelSeparator).X * k));
+                            parts.Add((runeName, runeCol, ImGui.CalcTextSize(runeName).X * k));
+                        }
+                    }
+
+                    float wide = 0f;
+                    foreach (var part in parts) wide += part.Width;
+                    var ts = new Vector2(wide, fontPx);
+                    var at = new Vector2(screen.X - (wide * 0.5f), priceTopY);
                     dl.AddRectFilled(at - pad, at + ts + pad, monoBg, 2f);
-                    dl.AddText(font, fontPx, at + new Vector2(1f, 1f), ColorShadow, text);
-                    dl.AddText(font, fontPx, at, col, text);
+
+                    float penX = at.X;
+                    foreach (var part in parts)
+                    {
+                        var origin = new Vector2(penX, at.Y);
+                        dl.AddText(font, fontPx, origin + new Vector2(1f, 1f), ColorShadow, part.Text);
+                        dl.AddText(font, fontPx, origin, part.Col, part.Text);
+                        penX += part.Width;
+                    }
                 }
 
                 if (hasGlow)
                 {
-                    // Watched rune name(s) stacked ABOVE the price row (amber). Multiple lines when a monolith
-                    // has several tied-weight watched runes on its glowing sockets.
-                    float lineH = fontPx + 3f;
-                    float y = priceTopY - lineH;
-                    for (int r = v.GlowRuneLabels.Count - 1; r >= 0; r--)
-                    {
-                        var name = v.GlowRuneLabels[r];
-                        var ts = ImGui.CalcTextSize(name) * k;
-                        var at = new Vector2(screen.X - (ts.X * 0.5f), y);
-                        dl.AddRectFilled(at - pad, at + ts + pad, monoBg, 2f);
-                        dl.AddText(font, fontPx, at + new Vector2(1f, 1f), ColorShadow, name);
-                        dl.AddText(font, fontPx, at, glowCol, name);
-                        y -= lineH;
-                    }
+                    // The propagating rune(s) on ONE line above the price row (amber), best-valued first,
+                    // joined with " | ". One line rather than a stack: the label sits on the map, and a
+                    // tower of names over a monolith hides more than it tells.
+                    var names = string.Join(" | ", v.GlowRuneLabels);
+                    var ts = ImGui.CalcTextSize(names) * k;
+                    var at = new Vector2(screen.X - (ts.X * 0.5f), priceTopY - fontPx - 3f);
+                    dl.AddRectFilled(at - pad, at + ts + pad, monoBg, 2f);
+                    dl.AddText(font, fontPx, at + new Vector2(1f, 1f), ColorShadow, names);
+                    dl.AddText(font, fontPx, at, glowCol, names);
                 }
             }
         }
+
+        // Segments of one map label: text, its tint, and its measured width at the label's font size.
+        // Reused across monoliths and frames -- this runs in the draw loop, and a per-label allocation
+        // there is a per-frame allocation.
+        private readonly List<(string Text, uint Col, float Width)> mapLabelParts = new();
+
+        // Between the price and the rune on a sealed monolith's label. Spaced, because the two halves are
+        // different KINDS of fact and should not read as one phrase.
+        private const string MapLabelSeparator = " | ";
 
         private void DrawMonolithRewardsWindow()
         {
@@ -355,6 +485,20 @@ namespace RunecraftHelper
             ImGui.SetNextWindowSizeConstraints(new Vector2(260, 0), new Vector2(640, 900));
             if (ImGui.Begin("Monolith Rewards", ImGuiWindowFlags.AlwaysAutoResize))
             {
+                // Only shown when an 8+ hole monolith is in the area: that is the case still reported
+                // as wrong, it is rare enough that a reporter gets one shot at capturing it, and on
+                // every ordinary map the button would just be clutter.
+                if (this.HasBigMonolith())
+                {
+                    if (ImGui.Button("Copy for bug report")) this.OpenBugReport(null);
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip(
+                            "An 8+ hole monolith is nearby. Open its Runeshape Combinations panel\n" +
+                            "first, then press this: with the panel open, the report can compare\n" +
+                            "the game's own recipe list against ours.");
+                    ImGui.Separator();
+                }
+
                 float min = this.Settings.MonolithRewardsMinExalted;
 
                 // Colour thresholds reuse the recipe-overlay logic (PickColor/ColorMode). In Relative
@@ -536,12 +680,15 @@ namespace RunecraftHelper
             ImGui.Text($"Area level: {v.AreaLevel}");
             if (v.IsForeign)
                 ImGui.TextColored(red, "FOREIGN monolith (recipe-mode 0) — standalone \"additional\", not part of the Expedition dig, excluded from the route");
-            ImGui.TextColored(grey, $"device 0x{v.EntityId:X}   station 0x{v.StationAddr:X}   mode={v.RecipeMode}   activated={v.Activated}   glow={v.GlowCount}   +0x40={FmtI(v.Field40)}  +0x44={FmtI(v.Field44)}");
+            ImGui.TextColored(grey, $"device 0x{v.EntityId:X}   station 0x{v.StationAddr:X}   mode={v.RecipeMode}   emp={v.RunesEmpowered}   chainFrame={RuneChainHighlightActive(v)}   activated={v.Activated}   glow={v.GlowCount}   +0x40={FmtI(v.Field40)}  +0x44={FmtI(v.Field44)}");
             if (!string.IsNullOrEmpty(v.SmStates))
                 ImGui.TextColored(grey, $"SM states: {v.SmStates}");
 
+            // Same report as the rewards window's button, focused on the selected monolith. This entry
+            // point has no hole-count condition, which is the fallback when the hole count itself
+            // under-reads and the other button therefore never appears.
             if (ImGui.Button("Copy report"))
-                ImGui.SetClipboardText(BuildDebugReport(v));
+                this.OpenBugReport(v);
             ImGui.SameLine();
             ImGui.TextDisabled($"{v.Candidates.Count} recipe(s) offered");
 
@@ -644,24 +791,6 @@ namespace RunecraftHelper
             return string.Join(" · ", parts);
         }
 
-        // Discord-pasteable plain-text dump of the selected monolith.
-        private static string BuildDebugReport(MonoView v)
-        {
-            var sb = new System.Text.StringBuilder();
-            sb.AppendLine($"Monolith: {v.AnchorName} (idx {v.AnchorIdx})  p={v.AnchorPos} hole{v.AnchorPos + 1}  " +
-                          $"N={v.HoleCount} (sockets={v.SocketsState})  areaLvl={v.AreaLevel}  mode={v.RecipeMode}{(v.IsForeign ? " FOREIGN(mode=0)" : "")}  activated={v.Activated}  glow={v.GlowCount}  +0x40={FmtI(v.Field40)} +0x44={FmtI(v.Field44)}");
-            sb.AppendLine($"device 0x{v.EntityId:X}  station 0x{v.StationAddr:X}");
-            if (!string.IsNullOrEmpty(v.SmStates))
-                sb.AppendLine($"SM states: {v.SmStates}");
-            if (v.AnchorIdx < 0 && !string.IsNullOrEmpty(v.StationDiag))
-                sb.AppendLine($"resolve failed: {v.StationDiag}");
-            sb.AppendLine($"offered {v.Candidates.Count}:");
-            foreach (var c in v.Candidates)
-                sb.AppendLine($"  row{c.Row} size{c.Size} [{(c.Full ? "N" : "RW")}] cat{c.Category} " +
-                              $"{c.Reward} (FK{c.RewardIdx} {c.RewardId}) lvl{c.MinLevel}-{c.MaxLevel} | {MarkAnchor(c.Runes, v.AnchorPos)}");
-            return sb.ToString();
-        }
-
         // ── enumeration / resolution ──────────────────────────────────────────
         private void ResetMonolithScan()
         {
@@ -681,6 +810,8 @@ namespace RunecraftHelper
             {
                 this.ResetMonolithScan();
                 this.candidateRecipes.Clear();
+                this.areaContentTagsOk = false;
+                this.areaContentTags.Clear();
                 this.monolithArea = area.AreaHash;
                 this.monolithAreaAddress = area.Address;
             }
@@ -712,6 +843,17 @@ namespace RunecraftHelper
 
         private IEnumerable<MonoView?> EnumerateMonoliths()
         {
+            // Detonation-order state the chain valuation below needs (waves ahead, what is already
+            // propagating, where Power lands). It MUST be rebuilt here rather than at a caller: there are two
+            // scan entry points sharing one throttle -- this window and EnsureExpeditionMonoliths on the
+            // planner path -- so whichever wins the 750 ms race performs the scan and the other is skipped.
+            // With the rebuild sitting at only one of them, the planner path valued every monolith against
+            // empty maps and silently took the "no plan" fallback (every rune priced against ALL waves on the
+            // map, and no duplicate suppression at all), while the maps themselves looked perfectly correct
+            // when inspected. Reading `this.monolithViews` here is deliberate: it is still the PREVIOUS
+            // scan's list, which is exactly the ordering the rebuild wants.
+            this.RuneChainRebuildWavesAhead();
+
             var area = Core.States.InGameStateObject.CurrentAreaInstance;
             if (area == null) yield break;
             int areaLevel = area.CurrentAreaLevel;
@@ -739,7 +881,13 @@ namespace RunecraftHelper
                     continue;
                 if (!e.TryGetComponent<StateMachine>(out var sm)) continue;
 
-                var v = new MonoView { EntityId = e.Address.ToInt64(), AreaLevel = areaLevel };
+                var v = new MonoView
+                {
+                    EntityId = e.Address.ToInt64(),
+                    EntityNum = e.Id,
+                    Path = path,
+                    AreaLevel = areaLevel,
+                };
 
                 // Collected gate: the device persists (IsValid stays true, Life 100/100) after the player
                 // collects a monolith, so the "still available" signal is its StateMachine "activated" state.
@@ -805,10 +953,18 @@ namespace RunecraftHelper
                     // "additional" monolith=0. Live-confirmed: dig 1297/1299 = mode 1, standalone 1383 = mode 0.
                     if (this.TryReadI32(station + StationRecipeModeOffset, out var rmode)) v.RecipeMode = rmode;
 
+                    // Power-empowered flag (station+0x5d) — see StationRunesEmpoweredOffset.
+                    if (this.TryReadU8(station + StationRunesEmpoweredOffset, out var emp))
+                        v.RunesEmpowered = emp != 0;
+
                     // Panel-open listener: an in-module vtable ptr only while THIS monolith's Combinations
                     // panel is open (null on the others). Direct signal of which monolith the player is
                     // browsing — used to anchor the locked-recipe highlight to the right one.
                     v.PanelOpen = IsExeAddr(this.ReadPtr(station + StationPanelOpenOffset));
+
+                    // Area gate (HF9): resolved once per area, cheap after the first hit, and needed by
+                    // both candidate builders below.
+                    this.RefreshAreaContentTags();
 
                     // Anchor-less "unique" monolith: no pre-placed rune at station +0x28. Normal monoliths
                     // always carry one (docs §6.6), so a null anchor is the discriminator under which the
@@ -816,7 +972,7 @@ namespace RunecraftHelper
                     if (this.ReadPtr(station + StationAnchorRefOffset) == IntPtr.Zero && v.HoleCount > 0)
                     {
                         v.IsUnique = true;
-                        this.BuildCandidatesUnique(v, areaLevel);
+                        this.BuildCandidates(v, areaLevel);
                     }
                     else if (this.TryReadAnchor(station, out var aidx, out var apos, out var adiag))
                     {
@@ -830,19 +986,35 @@ namespace RunecraftHelper
                         v.StationDiag = $"station resolved, anchor read failed: {adiag}";
                     }
 
-                    // Sealed (rerolled) monolith: the reward is locked in — the player can no longer
-                    // pick. Show ONLY the selected reward's value, not the max over the anchor
-                    // candidates (which would over-report). The selection is the recipe row pointer at
-                    // station+0x60; resolve it by language-independent Id against the offline catalog.
-                    // Runs independent of the anchor read (it can fail on odd stations) — +0x60 alone
-                    // identifies the locked recipe.
-                    if (v.IsRerolled && this.TryReadSelectedRecipeId(station, out var selId))
+                    // A recipe is COMMITTED on this monolith. The signal is station+0x60 alone: it is
+                    // null on an untouched monolith and holds the chosen recipe row once a choice exists,
+                    // however that choice was made -- the player picking normally, or the game force-rolling
+                    // one after a currency reroll. Verified live 2026-09-04: two untouched monoliths read
+                    // +0x60 == 0 while every chosen one resolved a real Id ("4SlotArchaicRuneofDecay1",
+                    // "8SlotKatlasGloom1"), all of them with is_rerolled == 0.
+                    //
+                    // This used to be gated on IsRerolled, which was a misreading: is_rerolled means the
+                    // monolith has ALREADY been rerolled with currency and is now sealed against being
+                    // rerolled again (that reroll also force-picks a random recipe). It says nothing about
+                    // whether a recipe is committed, so the gate hid every ordinary player choice -- and
+                    // with it the rune-chain's "this rune is already taken" rule.
+                    //
+                    // Once committed, the other offers are moot: show ONLY the selected reward's value
+                    // rather than the max over the anchor candidates, which would over-report a reward the
+                    // player can no longer take. Runs independent of the anchor read (it can fail on odd
+                    // stations) -- +0x60 alone identifies the recipe.
+                    if (this.TryReadSelectedRecipeId(station, out var selId))
                     {
                         v.SelectedRecipeId = selId;
-                        var sel = this.monolithRecipes.Find(
-                            r => string.Equals(r.id, selId, StringComparison.Ordinal));
+                        var sel = this.recipesById.GetValueOrDefault(selId);
                         if (sel != null)
                         {
+                            // What the monolith was worth BEFORE the choice, so the map can tell a player
+                            // who took the money from one who gave it up for a rune. Read here because the
+                            // next line is the only moment both are known.
+                            foreach (var c in v.Candidates)
+                                if (c.Priced) v.BestOffered = Math.Max(v.BestOffered, c.UnitEx * c.Count);
+
                             v.Candidates.Clear();
                             this.AddCandidate(v, sel);
                             if (v.AnchorIdx < 0) v.StationDiag = string.Empty; // locked recipe is enough
@@ -862,6 +1034,10 @@ namespace RunecraftHelper
                 foreach (var c in v.Candidates)
                     if (c.Priced) best = Math.Max(best, c.UnitEx * c.Count);
                 v.Best = best;
+
+                // Rune-chain value: the offered recipe with the highest JOINT (reward + propagated-rune)
+                // value. No-op unless the feature is on. See RunecraftHelperCore.RuneChain.cs.
+                this.RuneChainResolveBest(v);
 
                 // Foreign standalone monolith (current "modified Expedition" league): NOT part of the explosive
                 // dig — the player collects it by hand, so the chain planner must never anchor to it. The game's
@@ -959,64 +1135,70 @@ namespace RunecraftHelper
         // There is NO category/theme filter — the "theme" is emergent from which rune sits at which hole.
         private void BuildCandidates(MonoView v, int areaLevel)
         {
-            if (v.AnchorIdx < 0 || v.AnchorPos < 0 || v.HoleCount <= 0) return;
-            var key = (v.AnchorIdx, v.AnchorPos, v.HoleCount, areaLevel, false);
+            if (v.HoleCount <= 0 || (!v.IsUnique && (v.AnchorIdx < 0 || v.AnchorPos < 0))) return;
+            var key = (v.AnchorIdx, v.AnchorPos, v.HoleCount, areaLevel, v.IsUnique);
             if (!this.candidateRecipes.TryGetValue(key, out var matches))
             {
+                var source = this.monolithRecipes;
+                if (!v.IsUnique && !this.recipesByAnchor.TryGetValue((v.AnchorIdx, v.AnchorPos), out source)) return;
                 matches = new();
-                if (!this.recipesByAnchor.TryGetValue((v.AnchorIdx, v.AnchorPos), out var indexed)) indexed = new();
-            foreach (var rec in indexed)
+                foreach (var rec in source)
+                    if (this.OfferVerdict(v, rec, areaLevel, skipAnchor: v.IsUnique) == OfferDrop.Offered)
+                        matches.Add(rec);
+                this.candidateRecipes[key] = matches;
+            }
+            foreach (var rec in matches) this.AddCandidate(v, rec);
+            v.Candidates.Sort((a, b) => (b.UnitEx * b.Count).CompareTo(a.UnitEx * a.Count));
+        }
+
+        // Why a catalog recipe is, or is not, offered on this monolith. Exists so the bug report can
+        // name the gate that dropped a recipe the player can see in the panel — the whole point of the
+        // report being that it identifies the fault on the FIRST submission. It is therefore the single
+        // source of truth: both offer paths decide through it, so a report can never describe a rule
+        // the plugin no longer applies.
+        private enum OfferDrop
+        {
+            Offered = 0,
+            NoRuneAtAnchor,   // recipe shorter than the anchor hole index (size <= p)
+            SizeOverHoles,    // size > N
+            AnchorMismatch,   // runeIdx[p] != anchor rune
+            LevelBand,        // area level outside [minLevel, maxLevel]
+            PartialWeights,   // size < N and Expedition2RunesWeights doesn't permit (rune, p+1, size) here
+            AreaTags,         // HF9 per-area content-tag gate
+        }
+
+        private OfferDrop OfferVerdict(MonoView v, MonoRecipe rec, int areaLevel, bool skipAnchor)
+        {
+            if (rec.size > v.HoleCount) return OfferDrop.SizeOverHoles;
+
+            // Area-level gate: tiered rewards (e.g. Thaumaturgic Flux Levels 5..18) carry a
+            // [minLevel, maxLevel] band in the .dat and only the tier covering the current area
+            // level is offered. Untiered recipes use 1..100, so this never drops them.
+            if (areaLevel > 0 && rec.maxLevel > 0 &&
+                (areaLevel < rec.minLevel || areaLevel > rec.maxLevel)) return OfferDrop.LevelBand;
+
+            // The anchor-less "unique" station runs the game's skip-anchor branch, which bypasses BOTH
+            // the runeIdx[p]==anchor match AND the size==N/partial gate.
+            if (!skipAnchor)
             {
-                if (rec.runeIdx == null || rec.runeIdx.Count <= v.AnchorPos) continue;
-                if (rec.size > v.HoleCount) continue;
-                if (rec.runeIdx[v.AnchorPos] != v.AnchorIdx) continue;
-                // Area-level gate: tiered rewards (e.g. Thaumaturgic Flux Levels 5..18) carry a
-                // [minLevel, maxLevel] band in the .dat and only the tier covering the current area
-                // level is offered. Untiered recipes use 1..100, so this never drops them.
-                if (areaLevel > 0 && rec.maxLevel > 0 &&
-                    (areaLevel < rec.minLevel || areaLevel > rec.maxLevel)) continue;
+                if (rec.runeIdx == null || rec.runeIdx.Count <= v.AnchorPos) return OfferDrop.NoRuneAtAnchor;
+                if (rec.runeIdx[v.AnchorPos] != v.AnchorIdx) return OfferDrop.AnchorMismatch;
                 // Partial-size gate: size==N is always offered; size<N only when Expedition2RunesWeights
                 // has a (rune, position, size) row whose minLevel the area level meets.
                 if (rec.size != v.HoleCount &&
-                    !this.IsPartialAllowed(v.AnchorIdx, v.AnchorPos, rec.size, areaLevel)) continue;
-
-                matches.Add(rec);
+                    !this.IsPartialAllowed(v.AnchorIdx, v.AnchorPos, rec.size, areaLevel))
+                    return OfferDrop.PartialWeights;
             }
 
-                this.candidateRecipes[key] = matches;
-            }
-            foreach (var rec in matches) this.AddCandidate(v, rec);
-            v.Candidates.Sort((a, b) => (b.UnitEx * b.Count).CompareTo(a.UnitEx * a.Count));
+            // Area gate (0.5.5 HF9): a recipe carrying a non-empty tag array is offered only in an
+            // area whose content-tag set shares one of those values. Ungated recipes are unaffected,
+            // and a failed tag read disables the gate rather than dropping anything.
+            if (!this.AreaAllowsRecipe(rec)) return OfferDrop.AreaTags;
+
+            return OfferDrop.Offered;
         }
 
-        // Recipes an anchor-less "unique" monolith offers. Decoded from the same offer builder
-        // FUN_141e33b00 (docs/re-findings.md §6.12): when the station carries no pre-placed anchor
-        // (station +0x28 == 0), the game calls it with the skip-anchor flag set (param_5 != 0), which
-        // bypasses BOTH the runeIdx[p]==anchor match AND the size==N/partial gate. What remains is just
-        //   recipe not disabled (+0x75==0, true for every row)  AND  size <= N  AND  level band passes.
-        // So it offers the whole catalog that fits the holes — hence the very large list.
-        private void BuildCandidatesUnique(MonoView v, int areaLevel)
-        {
-            if (v.HoleCount <= 0) return;
-            var key = (-1, -1, v.HoleCount, areaLevel, true);
-            if (!this.candidateRecipes.TryGetValue(key, out var matches))
-            {
-                matches = new();
-                foreach (var rec in this.monolithRecipes)
-                {
-                    if (rec.size > v.HoleCount) continue;
-                    if (areaLevel > 0 && rec.maxLevel > 0 &&
-                        (areaLevel < rec.minLevel || areaLevel > rec.maxLevel)) continue;
-                    matches.Add(rec);
-                }
-                this.candidateRecipes[key] = matches;
-            }
-            foreach (var rec in matches) this.AddCandidate(v, rec);
-            v.Candidates.Sort((a, b) => (b.UnitEx * b.Count).CompareTo(a.UnitEx * a.Count));
-        }
-
-        // Build a priced MonoCand from a recipe row and append it to the view. Shared by the anchored
-        // (BuildCandidates) and anchor-less (BuildCandidatesUnique) offer paths.
+        // Both anchored and unique stations use the same pricing pass.
         private void AddCandidate(MonoView v, MonoRecipe rec)
         {
             v.Offered.Add(rec);   // kept for the glow-rune scan (which runes offered recipes can place per socket)
@@ -1047,6 +1229,11 @@ namespace RunecraftHelper
                 {
                     c.UnitEx = u;
                     c.Priced = true;
+                    c.PriceVia = "name";
+                }
+                else
+                {
+                    c.PriceVia = $"MISS name=\"{rec.reward.name}\" meta={LastMetaSegment(rec.reward.id)}";
                 }
             }
             else
@@ -1168,7 +1355,16 @@ namespace RunecraftHelper
         {
             v.GlowRuneLabels.Clear();
             v.GlowSockets.Clear();
-            if (!this.Settings.ShowGlowRunes || station == IntPtr.Zero) return;
+            // GlowSockets (the gold-frame POSITIONS) also feed the rune-chain valuation, which is a separate
+            // feature from the scouting labels — read them when either wants them, but only run the watch-table
+            // matching (the labels) when scouting is actually on.
+            bool wantLabels = this.Settings.ShowGlowRunes;
+            // The map's "chosen rune instead of the price" label reads GlowSockets too, so it has to be
+            // able to ask for the scan on its own -- otherwise the label silently dies for anyone with
+            // both rune features off, which is exactly the player the label is most useful to.
+            bool wantForMapLabel = this.Settings.DrawMonolithValueOnMap && this.Settings.ShowChosenRuneOnMap;
+            if ((!wantLabels && !this.Settings.RuneChainEnabled && !wantForMapLabel) ||
+                station == IntPtr.Zero) return;
 
             IntPtr gFirst = this.ReadPtr(station + 0x40);
             IntPtr gLast = this.ReadPtr(station + 0x48);
@@ -1176,10 +1372,7 @@ namespace RunecraftHelper
             int cnt = (int)(((long)gLast - (long)gFirst) / 4);
             if (cnt <= 0 || cnt > 16) return;
 
-            List<int>? selRuneIdx = null;
-            if (this.TryReadSelectedRecipeId(station, out var selId))
-                selRuneIdx = this.monolithRecipes
-                    .Find(r => string.Equals(r.id, selId, StringComparison.Ordinal))?.runeIdx;
+            var selRuneIdx = this.recipesById.GetValueOrDefault(v.SelectedRecipeId)?.runeIdx;
 
             // Distinct rune indices sitting at (or rollable at) the glowing socket positions.
             var runeIdxAtGlow = new List<int>();
@@ -1206,117 +1399,100 @@ namespace RunecraftHelper
                 foreach (var rec in v.Offered)
                     if (rec.runeIdx != null && socket < rec.runeIdx.Count) Consider(rec.runeIdx[socket]);
             }
-            if (runeIdxAtGlow.Count == 0) return;
+            if (!wantLabels || runeIdxAtGlow.Count == 0) return;
+            // A monolith that renders no gold frame propagates nothing (recipe-mode 0/3 — the panel builder
+            // hands its row widgets an empty socket vector even though +0x40 is populated), so there is
+            // nothing to label even though we just read its sockets for the debug window.
+            if (!RuneChainHighlightActive(v)) return;
 
-            // Match against the watch table (Show only); keep the highest weight, show all ties.
-            float best = float.NegativeInfinity;
-            var matched = new List<(string name, float w)>();
+            // Label the runes WORTH propagating, ranked by the rune-chain weight table — no separate watch
+            // list to keep in sync. A rune at 1.0 or below (pure danger, or Wisdom's net cost) is not
+            // a reason to route the chain here, so it is not labelled at all.
+            var matched = new List<(string Name, double Mult)>();
             foreach (var ri in runeIdxAtGlow)
             {
                 var name = this.RuneNameByIndex(ri);
                 if (name == null) continue;
-                var e = this.Settings.GlowRunes.Find(
-                    g => g.Show && string.Equals(g.Rune, name, StringComparison.Ordinal));
-                if (e == null) continue;
-                matched.Add((name, e.Weight));
-                if (e.Weight > best) best = e.Weight;
+                double m = this.RuneChainEffMultAt(v.EntityId, name, v.RunesEmpowered);
+                if (m <= 1.0) continue;   // neutral, a net cost, or already propagating upstream
+                if (!matched.Exists(x => string.Equals(x.Name, name, StringComparison.Ordinal)))
+                    matched.Add((name, m));
             }
 
-            foreach (var m in matched)
-                if (m.w >= best && !v.GlowRuneLabels.Contains(m.name)) v.GlowRuneLabels.Add(m.name);
+            matched.Sort((a, b) => b.Mult.CompareTo(a.Mult));   // best first
+            for (int i = 0; i < matched.Count && i < MaxGlowRuneLabels; i++)
+                v.GlowRuneLabels.Add(matched[i].Name);
         }
 
-        // For the open Combinations panel: the watched rune name a given recipe would place on the open
-        // monolith's glowing socket(s), or empty. Used by DrawOverlay to label such recipe rows after the
-        // price. Matches the visible recipe to the offline catalog by Id → runeIdx[glowSocket].
+        // How a committed monolith's rune should appear on the map label.
+        private enum MapRuneMode
+        {
+            // Nothing committed, nothing propagating, or the player simply took the best-paying recipe --
+            // the price says it all.
+            None = 0,
+
+            // The player gave up reward value for this rune, so the price lies by omission: it reports a
+            // small number for a monolith that is worth walking to. The rune takes the price's place.
+            Replace,
+
+            // Sealed by a currency reroll. Both the price and the rune are pinned and neither can change,
+            // so both are shown -- "49 ex | Opulent". No intent can be read out of a rerolled monolith
+            // (the reroll force-picks at random), which is exactly why neither number gets to speak for
+            // the other.
+            Append,
+        }
+
+        // Which of the three the map label should use, plus the rune and its tint.
+        //
+        // The preconditions common to both rune modes, and why each is load-bearing:
+        //   • a recipe is committed (station+0x60) -- nothing is "chosen" before that;
+        //   • the recipe actually drops a rune on a GOLD socket, i.e. something propagates. Modes 0/3
+        //     render no gold frame at all (RuneChainHighlightActive), so there is no chosen rune to name.
+        // Then Append if the monolith is sealed, else Replace only when the choice cost reward value:
+        // equal or better means the player took the money, and the money is what the label should say.
+        //
+        // Tinted exactly like the panel's rune label -- amber above 1.0, grey at it, red below -- so a
+        // monolith committed to a worthless rune is not dressed up as a recommendation.
+        private MapRuneMode ResolveMapRune(MonoView v, out string rune, out uint color)
+        {
+            rune = string.Empty;
+            color = ColorGlowRune;
+            if (string.IsNullOrEmpty(v.SelectedRecipeId)) return MapRuneMode.None;
+            if (!RuneChainHighlightActive(v) || v.GlowSockets.Count == 0) return MapRuneMode.None;
+
+            var rec = this.recipesById.GetValueOrDefault(v.SelectedRecipeId);
+            if (rec == null) return MapRuneMode.None;
+
+            rune = this.RuneChainPropagatedRune(v, rec);
+            if (string.IsNullOrEmpty(rune)) return MapRuneMode.None;
+
+            double mult = this.RuneChainEffMultAt(v.EntityId, rune, v.RunesEmpowered);
+            color = mult > 1.0 ? ColorGlowRune : mult < 1.0 ? ColorRed : ColorRuneNeutral;
+
+            // Sealed: show both -- but an unpriced reward has no price to show, and "[5]  | Opulent" would
+            // read as a rendering fault rather than as missing data, so that case falls back to the rune
+            // alone (which is also all the old label could have drawn there: nothing).
+            if (v.IsRerolled) return v.Best > 0 ? MapRuneMode.Append : MapRuneMode.Replace;
+
+            return v.BestOffered > 0 && v.Best < v.BestOffered ? MapRuneMode.Replace : MapRuneMode.None;
+        }
+
+        // For the open Combinations panel: the name of the rune a given recipe would drop on the open
+        // monolith's gold socket(s) — but only when it is a rune worth propagating (chain multiplier above
+        // 1). Used by DrawOverlay to label such rows after the price when scouting is on but the full
+        // rune-chain valuation is off; with the valuation on, TryGetPropagatedRuneForRecipeId supersedes
+        // this (it also reports the neutral/negative runes, tinted by class).
         private string GlowRuneLabelForRecipe(string recipeId)
         {
             if (!this.Settings.ShowGlowRunes || string.IsNullOrEmpty(recipeId)) return string.Empty;
             var open = this.monolithViews.Find(v => v.PanelOpen);
             if (open == null || open.GlowSockets.Count == 0) return string.Empty;
-            var mr = this.monolithRecipes.Find(m => string.Equals(m.id, recipeId, StringComparison.Ordinal));
+            if (!RuneChainHighlightActive(open)) return string.Empty;
+            var mr = this.recipesById.GetValueOrDefault(recipeId);
             if (mr?.runeIdx == null) return string.Empty;
-            foreach (var g in open.GlowSockets)
-            {
-                if (g < 0 || g >= mr.runeIdx.Count) continue;
-                var name = this.RuneNameByIndex(mr.runeIdx[g]);
-                if (name != null &&
-                    this.Settings.GlowRunes.Exists(e => e.Show && string.Equals(e.Rune, name, StringComparison.Ordinal)))
-                    return name;
-            }
 
-            return string.Empty;
-        }
-
-        // Settings UI: the watched glow-rune table (show / weight / rune / effect) + add / remove. Drawn from
-        // DrawSettings under the "Show glow runes" toggle. Defaults can be toggled off but not deleted.
-        private void DrawGlowRuneTable()
-        {
-            var runes = this.Settings.GlowRunes;
-            string? removeKey = null;
-            if (ImGui.BeginTable("glowrunes", 5,
-                    ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.ScrollY,
-                    new Vector2(0f, Math.Min(runes.Count + 1, 10) * ImGui.GetFrameHeightWithSpacing())))
-            {
-                ImGui.TableSetupColumn("Show", ImGuiTableColumnFlags.WidthFixed, 40f);
-                ImGui.TableSetupColumn("Weight", ImGuiTableColumnFlags.WidthFixed, 66f);
-                ImGui.TableSetupColumn("Rune", ImGuiTableColumnFlags.WidthFixed, 92f);
-                ImGui.TableSetupColumn("Effect", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("##rm", ImGuiTableColumnFlags.WidthFixed, 22f);
-                ImGui.TableSetupScrollFreeze(0, 1);
-                ImGui.TableHeadersRow();
-
-                foreach (var g in runes)
-                {
-                    ImGui.TableNextRow();
-                    ImGui.PushID(g.Rune);
-
-                    ImGui.TableSetColumnIndex(0);
-                    bool show = g.Show;
-                    if (ImGui.Checkbox("##show", ref show)) g.Show = show;
-
-                    ImGui.TableSetColumnIndex(1);
-                    ImGui.SetNextItemWidth(60f);
-                    float w = g.Weight;
-                    if (ImGui.InputFloat("##w", ref w, 0f, 0f, "%.0f")) { if (w < 0f) w = 0f; g.Weight = w; }
-
-                    ImGui.TableSetColumnIndex(2);
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted(g.Rune);
-
-                    ImGui.TableSetColumnIndex(3);
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextDisabled(RuneEffects.TryGetValue(g.Rune, out var eff) ? eff : string.Empty);
-
-                    ImGui.TableSetColumnIndex(4);
-                    if (Array.IndexOf(DefaultGlowRuneNames, g.Rune) < 0)   // defaults can't be removed
-                    {
-                        if (ImGui.SmallButton("×")) removeKey = g.Rune;
-                        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Remove from table");
-                    }
-
-                    ImGui.PopID();
-                }
-
-                ImGui.EndTable();
-            }
-
-            if (removeKey != null)
-                runes.RemoveAll(g => string.Equals(g.Rune, removeKey, StringComparison.Ordinal));
-
-            // Add a rune not already in the table (all 34, with their effect).
-            if (ImGui.BeginCombo("Add rune", "+ add…", ImGuiComboFlags.HeightLarge))
-            {
-                foreach (var name in AllRuneNames)
-                {
-                    if (runes.Exists(g => string.Equals(g.Rune, name, StringComparison.Ordinal))) continue;
-                    var eff = RuneEffects.TryGetValue(name, out var e) ? e : string.Empty;
-                    if (ImGui.Selectable($"{name}  —  {eff}"))
-                        runes.Add(new GlowRuneEntry { Rune = name, Weight = 100f, Show = true });
-                }
-
-                ImGui.EndCombo();
-            }
+            var rune = this.RuneChainPropagatedRune(open, mr);
+            return this.RuneChainEffMult(rune, open.RunesEmpowered) > 1.0 ? rune : string.Empty;
         }
 
         // Reward metaId of the locked recipe for the monolith whose Runeshape Combinations panel is
@@ -1333,8 +1509,7 @@ namespace RunecraftHelper
             foreach (var v in this.monolithViews)
             {
                 if (!v.PanelOpen || !v.IsRerolled || string.IsNullOrEmpty(v.SelectedRecipeId)) continue;
-                var rec = this.monolithRecipes.Find(
-                    r => string.Equals(r.id, v.SelectedRecipeId, StringComparison.Ordinal));
+                var rec = this.recipesById.GetValueOrDefault(v.SelectedRecipeId);
                 var id = rec?.reward?.id;
                 this.lockedPanelMetaId = string.IsNullOrEmpty(id) ? string.Empty : LastMetaSegment(id);
                 this.lockedPanelName = rec?.reward?.name ?? string.Empty;
@@ -1349,6 +1524,16 @@ namespace RunecraftHelper
             var buf = new byte[4];
             if (!ReadProcessMemory(this.processHandle, addr, buf, (uint)buf.Length, out _)) return false;
             val = BitConverter.ToInt32(buf, 0);
+            return true;
+        }
+
+        private bool TryReadU8(IntPtr addr, out byte val)
+        {
+            val = 0;
+            if (addr == IntPtr.Zero) return false;
+            var buf = new byte[1];
+            if (!ReadProcessMemory(this.processHandle, addr, buf, 1, out _)) return false;
+            val = buf[0];
             return true;
         }
 
@@ -1381,6 +1566,11 @@ namespace RunecraftHelper
             public string description { get; set; } = string.Empty;
             public int minLevel { get; set; }
             public int maxLevel { get; set; }
+
+            // 0.5.5 HF9 area gate. Present only on a recipe the client restricts by area (one of
+            // 322 today: 7SlotAldursLogbook1, tag 54); absent/null means no restriction, which is
+            // also the pre-HF9 meaning, so an older catalog keeps working unchanged.
+            public List<int>? areaTags { get; set; }
         }
 
         private sealed class MonoReward
@@ -1393,12 +1583,19 @@ namespace RunecraftHelper
         private sealed class MonoView
         {
             public long EntityId;          // device entity address
+            public uint EntityNum;         // device entity id (the number Radar/GH show)
+            public string Path = string.Empty; // device metadata path (a "rare" monolith may be a path variant)
             public long StationAddr;       // resolved RuneStation address (0 if unresolved)
             public float Distance;
             public Vector2 GridPos;        // monolith grid position (for the radar-map projection)
             public float TerrainHeight;    // monolith terrain height (for the radar-map projection)
             public bool HasPos;            // GridPos/TerrainHeight were read
             public double Best;            // best priced reward total (header tint + map label)
+            // Best priced total among the offers this monolith HAD, captured just before a committed
+            // recipe replaces the candidate list. Best then names the committed recipe alone, so the PAIR
+            // is what says whether reward value was traded away -- which is the map label's cue that the
+            // player was after the rune, not the money.
+            public double BestOffered;
             public int HoleCount;          // N — authoritative, from station +0x38
             public int SocketsState = -1;  // StateMachine "sockets" value (for debug; can under-read N)
             public int AreaLevel;
@@ -1412,11 +1609,26 @@ namespace RunecraftHelper
             public int AnchorPos = -1;
             public string AnchorName = "?";
             public bool IsUnique;          // anchor-less "unique" monolith: offers all size<=N (docs §6.12)
-            public bool IsRerolled;        // sealed: SM "is_rerolled"=1 → recipe locked, show only selection
+            // SM "is_rerolled"=1 → this monolith has been rerolled with currency and is SEALED against
+            // another reroll (the reroll re-rolls its recipes/runes and force-picks one at random). NOT a
+            // "recipe committed" flag — that is SelectedRecipeId / station+0x60, which an ordinary player
+            // choice fills while this stays 0.
+            public bool IsRerolled;
             public bool PanelOpen;         // this monolith's Combinations panel is open (station+0xB8 set)
-            public string SelectedRecipeId = string.Empty; // locked recipe Id (station+0x60), when sealed
+            public string SelectedRecipeId = string.Empty; // committed recipe Id (station+0x60); empty = untouched
             public string StationDiag = string.Empty; // why station/anchor failed to resolve (debug)
             public string SmStates = string.Empty;     // all StateMachine states "name=value" (debug)
+            public bool RunesEmpowered;    // station+0x5d — a Power rune is already in effect on this station
+            // Rune-chain valuation (RunecraftHelperCore.RuneChain.cs; all zero/empty unless RuneChainEnabled).
+            public double BestCombined;                    // best joint reward+chain value (falls back to Best)
+            public double ChainBestEx;                     // the chain part of that joint best
+            public string ChainBestRune = string.Empty;    // rune the joint-best recipe would propagate
+            public string ChainBestRecipeId = string.Empty; // that recipe's Expedition2Recipes Id
+
+            // Waves this monolith is EXPECTED to spawn: the length of the recipe already locked in, else of
+            // the one we recommend, else its socket count. Feeds the "waves still ahead" count that prices
+            // every rune propagated earlier in the chain (RuneChainRebuildWavesAhead).
+            public int ExpectedWaves;
             public List<MonoCand> Candidates = new();
             public List<string> GlowRuneLabels = new(); // watched runes on glowing sockets to label on the map (weight-filtered)
             public List<int> GlowSockets = new();        // raw glowing socket indices (station+0x40); used by the panel rune overlay
@@ -1439,6 +1651,7 @@ namespace RunecraftHelper
             public int MinLevel;
             public int MaxLevel;
             public bool Full;             // true = size==N (always offered); false = partial via RunesWeights
+            public string PriceVia = string.Empty; // which price key resolved (or why none) — for the bug report
         }
     }
 }
